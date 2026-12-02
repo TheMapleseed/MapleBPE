@@ -62,9 +62,9 @@ fn main() -> BoxResult<()> {
     // Every implementation must agree before any timing is reported.
     let reference = model.encode(&text)?;
     assert_eq!(
-        model.encode_parallel(&text, 0)?,
+        model.encode_parallel(&text, 1)?,
         reference,
-        "tok-bpe encode_parallel disagrees"
+        "tok-bpe 1-thread disagrees with default all-core encode"
     );
     assert_eq!(
         tiktoken.encode_ordinary(&text),
@@ -120,25 +120,23 @@ fn main() -> BoxResult<()> {
     println!();
 
     let mut reuse = Vec::new();
-    report("tok-bpe      1 thread ", bytes, iterations, || {
-        model
-            .encode_into(&text, &mut reuse)
-            .map(|()| black_box(reuse.len()))
-            .unwrap_or(0)
-    });
     report(
         &format!("tok-bpe      doc   {threads:>2}t"),
         bytes,
         iterations,
         || {
-            black_box(
-                model
-                    .encode_parallel(&text, 0)
-                    .map(|ids| ids.len())
-                    .unwrap_or(0),
-            )
+            model
+                .encode_into(&text, &mut reuse)
+                .map(|()| black_box(reuse.len()))
+                .unwrap_or(0)
         },
     );
+    report("tok-bpe      1 thread ", bytes, iterations, || {
+        model
+            .encode_parallel_into(&text, 1, &mut reuse)
+            .map(|()| black_box(reuse.len()))
+            .unwrap_or(0)
+    });
     report(
         &format!("tok-bpe      batch {threads:>2}t"),
         bytes,
@@ -218,18 +216,42 @@ fn main() -> BoxResult<()> {
         iterations,
     );
 
-    // Interleaved, single-thread, buffer-reusing head-to-head.
+    // Interleaved single-document head-to-head, each library's default encode_into.
     let mut ours_buf = Vec::new();
     let mut hf_buf = Vec::new();
     paired(
-        "tok-bpe",
+        "tok-bpe doc",
         || {
             model
                 .encode_into(&text, &mut ours_buf)
                 .map(|()| ours_buf.len())
                 .unwrap_or(0)
         },
-        "huggingface",
+        "huggingface doc",
+        || {
+            hf_buf.clear();
+            hf.encode_into(
+                &text,
+                &tokenizers::pipeline::EncodeOptions::default(),
+                &mut hf_buf,
+            )
+            .map(|()| hf_buf.len())
+            .unwrap_or(0)
+        },
+        bytes,
+        iterations,
+    );
+
+    // Interleaved, explicit single-thread head-to-head for reference.
+    paired(
+        "tok-bpe 1t",
+        || {
+            model
+                .encode_parallel_into(&text, 1, &mut ours_buf)
+                .map(|()| ours_buf.len())
+                .unwrap_or(0)
+        },
+        "huggingface 1t",
         || {
             hf_buf.clear();
             hf.encode_into(

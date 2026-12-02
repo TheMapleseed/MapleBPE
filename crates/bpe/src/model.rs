@@ -1,26 +1,38 @@
 //! The byte-level BPE tokenizer: a validated model with encode and decode.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tok_core::error::preview;
 use tok_core::limits::{BYTE_VOCAB, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE};
 use tok_core::special::{CleanSegment, clean_segments, validate_contents};
-use tok_core::{Error, Security, SpecialToken, Tokenizer, parallel};
+use tok_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer, parallel};
 
 use crate::merge::{MergeTable, STACK_LIMIT, Scratch, hash_bytes, short_eq};
 use crate::pretokenize::Pretokenizer;
 
-/// Minimum text size before `encode` uses the multi-token piece cache, a
-/// fixed array on the stack.
-const DOC_CACHE_MIN_TEXT_BYTES: usize = 512;
-/// Power-of-two slot count for the multi-token piece cache (`1024 * 24 = 24 KiB`, L1-resident).
+/// Shards and documents at or above this size use the 24 KiB stack-resident
+/// zero-copy [`DocSlot`] cache; smaller slices use the persistent per-thread
+/// [`InlineSlot`] cache without stack-zeroing cost.
+const DOC_CACHE_MIN_BYTES: usize = 8 * 1024;
+/// Power-of-two slot count for [`DocSlot`] (`1024 * 24 = 24 KiB`, L1-resident).
 const DOC_CACHE_LEN: usize = 1024;
 
-/// Power-of-two slot count for the per-worker batch multi-token cache (`1024 * 52 = 52 KiB`).
+/// Power-of-two slot count for the per-worker multi-token cache (`1024 * 52 = 52 KiB`).
 const BATCH_CACHE_LEN: usize = 1024;
 const INLINE_BYTES: usize = 24;
 const INLINE_IDS: usize = 6;
+
+/// Batch items at or above this size are sharded across workers when cores are free.
+const LARGE_BATCH_ITEM_BYTES: usize = 64 * 1024;
+
+/// Process-unique identifier assigned to each constructed [`Bpe`] merge table,
+/// so thread-local worker caches stay warm across splits and calls on the same
+/// model while resetting cleanly when switched to another model.
+static NEXT_MODEL_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One merge: adjacent tokens `left` and `right` become token `id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,8 +67,9 @@ pub struct Parts {
 /// Token ids need not be contiguous, so a tokenizer imported from tiktoken or
 /// Hugging Face keeps the ids its vocabulary assigned. Merge priority is the
 /// order of [`merges`](Self::merges).
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct Bpe {
+    model_id: u64,
     tokens: Vec<Option<Vec<u8>>>,
     specials: Vec<SpecialToken>,
     merges: Vec<Merge>,
@@ -65,6 +78,20 @@ pub struct Bpe {
     security: Security,
     vocab_size: usize,
 }
+
+impl PartialEq for Bpe {
+    fn eq(&self, other: &Self) -> bool {
+        self.vocab_size == other.vocab_size
+            && self.pretokenizer == other.pretokenizer
+            && self.security == other.security
+            && self.specials == other.specials
+            && self.merges == other.merges
+            && self.tokens == other.tokens
+            && self.table == other.table
+    }
+}
+
+impl Eq for Bpe {}
 
 impl fmt::Debug for Bpe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -78,7 +105,7 @@ impl fmt::Debug for Bpe {
     }
 }
 
-/// Direct-mapped cache entry for multi-token pieces during document encoding.
+/// Direct-mapped zero-copy cache entry for multi-token pieces inside a large shard.
 #[derive(Clone, Copy)]
 struct DocSlot<'a> {
     piece: &'a [u8],
@@ -94,7 +121,7 @@ impl DocSlot<'_> {
     };
 }
 
-/// Owned inline cache entry reused across items on one Rayon worker thread.
+/// Owned inline cache entry reused across shards, splits, and calls on a worker thread.
 #[derive(Clone, Copy)]
 struct InlineSlot {
     byte_len: u8,
@@ -112,8 +139,9 @@ impl InlineSlot {
     };
 }
 
-/// Per-worker state reused across `encode_batch` items on Rayon.
+/// Per-thread state reused across Rayon work-stealing splits and across calls.
 struct BatchWorker {
+    model_id: u64,
     scratch: Scratch,
     /// Exactly [`BATCH_CACHE_LEN`] slots, indexed by a masked hash.
     slots: Box<[InlineSlot]>,
@@ -122,8 +150,93 @@ struct BatchWorker {
 impl BatchWorker {
     fn new() -> Self {
         Self {
+            model_id: 0,
             scratch: Scratch::default(),
             slots: vec![InlineSlot::EMPTY; BATCH_CACHE_LEN].into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn prepare(&mut self, model_id: u64) {
+        if self.model_id != model_id {
+            for slot in &mut self.slots {
+                slot.byte_len = 0;
+            }
+            self.model_id = model_id;
+        }
+    }
+}
+
+thread_local! {
+    static LOCAL_WORKER: Cell<Option<Box<BatchWorker>>> = const { Cell::new(None) };
+}
+
+/// RAII lease on the calling OS thread's [`BatchWorker`].
+///
+/// Acquiring takes the `Box<BatchWorker>` out of thread-local storage in a
+/// single pointer swap (falling back to a fresh box only if re-entered), and
+/// dropping returns it so stolen Rayon splits and subsequent calls inherit a
+/// warm cache without re-allocating or re-zeroing 52 KiB.
+struct WorkerGuard {
+    worker: Option<Box<BatchWorker>>,
+}
+
+impl WorkerGuard {
+    #[inline]
+    fn acquire(model_id: u64) -> Self {
+        let mut worker = LOCAL_WORKER
+            .with(Cell::take)
+            .unwrap_or_else(|| Box::new(BatchWorker::new()));
+        worker.prepare(model_id);
+        Self {
+            worker: Some(worker),
+        }
+    }
+}
+
+impl Deref for WorkerGuard {
+    type Target = BatchWorker;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // `self.worker` is `Some` for the entire lifetime until `Drop`.
+        self.worker.as_deref().unwrap_or_else(|| unreachable!())
+    }
+}
+
+impl DerefMut for WorkerGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.worker.as_deref_mut().unwrap_or_else(|| unreachable!())
+    }
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if let Some(mut worker) = self.worker.take() {
+            worker.scratch.trim();
+            LOCAL_WORKER.with(|cell| {
+                if cell.get_mut_or_keep_empty() {
+                    cell.set(Some(worker));
+                }
+            });
+        }
+    }
+}
+
+trait CellSlotExt<T> {
+    fn get_mut_or_keep_empty(&self) -> bool;
+}
+
+impl<T> CellSlotExt<Option<T>> for Cell<Option<T>> {
+    #[inline]
+    fn get_mut_or_keep_empty(&self) -> bool {
+        match self.take() {
+            Some(existing) => {
+                self.set(Some(existing));
+                false
+            }
+            None => true,
         }
     }
 }
@@ -276,6 +389,7 @@ impl Bpe {
         table.populate_exact(&merged_ids, &tokens, threads);
         let vocab_size = tokens.iter().filter(|token| token.is_some()).count();
         Ok(Self {
+            model_id: NEXT_MODEL_ID.fetch_add(1, Ordering::Relaxed),
             tokens,
             specials,
             merges,
@@ -459,12 +573,15 @@ impl Bpe {
     }
 
     /// Encode `text`, turning special-token strings into ids even when
-    /// [`Security::parse_specials`] is off.
+    /// [`Security::parse_specials`] is off. Uses all available cores on large
+    /// inputs.
     ///
     /// Use this only for text you control, such as a chat template. Input from
     /// users should go through [`Tokenizer::encode`].
     pub fn encode_with_specials(&self, text: &str) -> Result<Vec<u32>, Error> {
-        self.encode_impl(text, true)
+        let mut out = Vec::new();
+        self.encode_impl(text, true, 0, &mut out)?;
+        Ok(out)
     }
 
     /// Encode a single document across up to `threads` Rayon workers (`0`
@@ -472,11 +589,128 @@ impl Bpe {
     ///
     /// Large documents are split where no pretokenizer match can cross the
     /// cut: after a newline followed by a letter or digit for `Subword`,
-    /// `Superword`, and `Cl100k`, and before a space that follows a letter for
-    /// `Gpt2`. With special-token parsing on, the text between specials is
-    /// split the same way. Short inputs are encoded on the calling thread.
+    /// `Superword`, and `Cl100k` (falling back to word-space boundaries on
+    /// single-line text for `Cl100k` and `Subword`), and before a space that
+    /// follows an ASCII letter for `Gpt2`. With special-token parsing on, the
+    /// text between specials is split the same way. Short inputs are encoded
+    /// on the calling thread without Rayon dispatch overhead.
     pub fn encode_parallel(&self, text: &str, threads: usize) -> Result<Vec<u32>, Error> {
-        let segments = clean_segments(text, self.security, &self.specials)?;
+        let mut out = Vec::new();
+        self.encode_parallel_into(text, threads, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`encode_parallel`](Self::encode_parallel), writing into `out` and
+    /// reusing its existing capacity. On error `out` is left empty.
+    pub fn encode_parallel_into(
+        &self,
+        text: &str,
+        threads: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), Error> {
+        self.encode_impl(text, self.security.parse_specials, threads, out)
+    }
+
+    /// Encode `text` into `out` across all available cores, reusing `out`'s
+    /// existing capacity. On error `out` is left empty.
+    ///
+    /// Behaves exactly like [`Tokenizer::encode`] (hidden-character policy,
+    /// special-token handling, and multithreaded sharding included), without
+    /// allocating a fresh output vector per call.
+    pub fn encode_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), Error> {
+        self.encode_parallel_into(text, 0, out)
+    }
+
+    fn split_for_parallel<'a>(&self, piece: &'a str, parts: usize) -> Vec<&'a str> {
+        match self.pretokenizer {
+            Pretokenizer::Gpt2 => parallel::shard_at_word_spaces(piece, parts),
+            Pretokenizer::Superword => parallel::shard_at_newlines(piece, parts),
+            Pretokenizer::Cl100k | Pretokenizer::Subword => {
+                let shards = parallel::shard_at_newlines(piece, parts);
+                if shards.len() > 1 {
+                    shards
+                } else {
+                    parallel::shard_at_word_spaces(piece, parts)
+                }
+            }
+        }
+    }
+
+    fn encode_impl(
+        &self,
+        text: &str,
+        parse_specials: bool,
+        threads: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), Error> {
+        let security = Security {
+            parse_specials,
+            ..self.security
+        };
+
+        // Fast path: when no special tokens need scanning and hidden characters
+        // are not stripped, shard first so each worker checks security, folds
+        // spaces if enabled, and encodes its shard in a single cache-hot pass.
+        if (!security.parse_specials || self.specials.is_empty())
+            && security.hidden != HiddenPolicy::Strip
+        {
+            let workers = parallel::worker_count(threads, text.len());
+            if workers > 1 && text.len() >= parallel::MIN_SHARD_BYTES {
+                let raw_shards = self.split_for_parallel(text, workers.saturating_mul(4));
+                if raw_shards.len() > 1 {
+                    let mut indexed = Vec::with_capacity(raw_shards.len());
+                    let mut base = 0usize;
+                    for shard in raw_shards {
+                        indexed.push((base, shard));
+                        base += shard.len();
+                    }
+                    let encoded = parallel::map_with_init(
+                        &indexed,
+                        threads,
+                        || WorkerGuard::acquire(self.model_id),
+                        |worker, &(byte_base, shard)| -> Result<Vec<u32>, Error> {
+                            let cleaned = security.clean_at(shard, byte_base)?;
+                            let mut ids = Vec::with_capacity(cleaned.len() / 2);
+                            self.encode_text_worker(&cleaned, worker, &mut ids);
+                            Ok(ids)
+                        },
+                    );
+                    let mut parts = Vec::with_capacity(encoded.len());
+                    for result in encoded {
+                        match result {
+                            Ok(ids) => parts.push(ids),
+                            Err(err) => {
+                                out.clear();
+                                return Err(err);
+                            }
+                        }
+                    }
+                    parallel::flatten_into(&parts, threads, out);
+                    return Ok(());
+                }
+            }
+
+            let cleaned = match security.clean(text) {
+                Ok(cleaned) => cleaned,
+                Err(err) => {
+                    out.clear();
+                    return Err(err);
+                }
+            };
+            out.clear();
+            out.reserve(cleaned.len() / 2);
+            let mut worker = WorkerGuard::acquire(self.model_id);
+            self.encode_text_worker(&cleaned, &mut worker, out);
+            return Ok(());
+        }
+
+        let segments = match clean_segments(text, security, &self.specials) {
+            Ok(segments) => segments,
+            Err(err) => {
+                out.clear();
+                return Err(err);
+            }
+        };
         let text_len: usize = segments
             .iter()
             .map(|segment| match segment {
@@ -485,70 +719,57 @@ impl Bpe {
             })
             .sum();
         let workers = parallel::worker_count(threads, text_len);
-        let parts = workers.saturating_mul(4);
+        let part_budget = workers.saturating_mul(4);
         let mut shards = Vec::new();
         for segment in &segments {
             match segment {
                 CleanSegment::Text(piece) if workers > 1 => {
-                    let split = match self.pretokenizer {
-                        Pretokenizer::Gpt2 => parallel::shard_at_word_spaces(piece, parts),
-                        _ => parallel::shard_at_newlines(piece, parts),
-                    };
-                    shards.extend(split.into_iter().map(Shard::Text));
+                    shards.extend(
+                        self.split_for_parallel(piece, part_budget)
+                            .into_iter()
+                            .map(Shard::Text),
+                    );
                 }
                 CleanSegment::Text(piece) => shards.push(Shard::Text(piece)),
                 CleanSegment::Special(id) => shards.push(Shard::Special(*id)),
             }
         }
         if workers <= 1 || shards.len() <= 1 {
-            let mut ids = Vec::with_capacity(text_len / 3);
-            for shard in &shards {
-                self.encode_shard(*shard, &mut ids);
+            out.clear();
+            out.reserve(text_len / 2);
+            let mut worker = WorkerGuard::acquire(self.model_id);
+            for &shard in &shards {
+                self.encode_shard_worker(shard, &mut worker, out);
             }
-            return Ok(ids);
+            return Ok(());
         }
-        let encoded = parallel::map(&shards, threads, |&shard| {
-            let mut ids = Vec::new();
-            self.encode_shard(shard, &mut ids);
-            ids
-        });
-        let total: usize = encoded.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(total);
-        for part in encoded {
-            out.extend_from_slice(&part);
-        }
-        Ok(out)
+        let parts = parallel::map_with_init(
+            &shards,
+            threads,
+            || WorkerGuard::acquire(self.model_id),
+            |worker, &shard| {
+                let mut ids = Vec::new();
+                self.encode_shard_worker(shard, worker, &mut ids);
+                ids
+            },
+        );
+        parallel::flatten_into(&parts, threads, out);
+        Ok(())
     }
 
-    fn encode_shard(&self, shard: Shard<'_>, ids: &mut Vec<u32>) {
+    fn encode_shard_worker(
+        &self,
+        shard: Shard<'_>,
+        worker: &mut BatchWorker,
+        ids: &mut Vec<u32>,
+    ) {
         match shard {
             Shard::Text(piece) => {
-                ids.reserve(piece.len() / 3);
-                self.encode_text(piece, ids);
+                ids.reserve(piece.len() / 2);
+                self.encode_text_worker(piece, worker, ids);
             }
             Shard::Special(id) => ids.push(id),
         }
-    }
-
-    fn encode_impl(&self, text: &str, parse_specials: bool) -> Result<Vec<u32>, Error> {
-        let mut ids = Vec::with_capacity(text.len() / 3);
-        self.encode_segments(text, parse_specials, &mut ids, |piece, out| {
-            self.encode_text(piece, out);
-        })?;
-        Ok(ids)
-    }
-
-    /// Encode `text` into `out`, which is cleared first and whose capacity is
-    /// reused. On error `out` is left empty.
-    ///
-    /// Behaves exactly like [`Tokenizer::encode`] (hidden-character policy and
-    /// special-token handling included), but lets a caller encode many documents
-    /// without allocating a new vector for each one.
-    pub fn encode_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), Error> {
-        out.clear();
-        self.encode_segments(text, self.security.parse_specials, out, |piece, ids| {
-            self.encode_text(piece, ids);
-        })
     }
 
     /// Apply the security settings (hidden-character policy, space folding,
@@ -576,20 +797,64 @@ impl Bpe {
         Ok(())
     }
 
-    fn encode_text(&self, text: &str, out: &mut Vec<u32>) {
-        let mut scratch = Scratch::default();
-        if text.len() < DOC_CACHE_MIN_TEXT_BYTES {
-            self.pretokenizer.for_each_piece(text, |piece| {
-                self.table.encode_into(piece.as_bytes(), &mut scratch, out);
-            });
+    fn encode_with_worker(&self, text: &str, worker: &mut BatchWorker) -> Result<Vec<u32>, Error> {
+        let mut out = Vec::with_capacity(text.len() / 3);
+        self.encode_segments(
+            text,
+            self.security.parse_specials,
+            &mut out,
+            |piece, ids| {
+                self.encode_text_worker(piece, worker, ids);
+            },
+        )?;
+        Ok(out)
+    }
+
+    fn encode_text_worker(&self, text: &str, worker: &mut BatchWorker, out: &mut Vec<u32>) {
+        if text.len() >= DOC_CACHE_MIN_BYTES {
+            self.encode_text_doc(text, &mut worker.scratch, out);
             return;
         }
+        self.pretokenizer.for_each_piece(text, |piece| {
+            let bytes = piece.as_bytes();
+            if bytes.len() < 3 || bytes.len() > STACK_LIMIT {
+                self.table.encode_into(bytes, &mut worker.scratch, out);
+                return;
+            }
+            let h = hash_bytes(bytes);
+            if let Some(id) = self.table.exact_get(bytes, h) {
+                out.push(id);
+                return;
+            }
+            if bytes.len() > INLINE_BYTES {
+                self.table.encode_short(bytes, out);
+                return;
+            }
+            let slot = &mut worker.slots[(h as usize) & (BATCH_CACHE_LEN - 1)];
+            if usize::from(slot.byte_len) == bytes.len()
+                && short_eq(&slot.bytes[..bytes.len()], bytes)
+            {
+                out.extend_from_slice(&slot.ids[..usize::from(slot.id_len)]);
+                return;
+            }
+            let start = out.len();
+            self.table.encode_short(bytes, out);
+            let produced = out.len() - start;
+            if produced > 0 && produced <= INLINE_IDS {
+                slot.byte_len = bytes.len() as u8;
+                slot.id_len = produced as u8;
+                slot.bytes[..bytes.len()].copy_from_slice(bytes);
+                slot.ids[..produced].copy_from_slice(&out[start..]);
+            }
+        });
+    }
 
+    fn encode_text_doc(&self, text: &str, scratch: &mut Scratch, out: &mut Vec<u32>) {
         let mut cache = [DocSlot::EMPTY; DOC_CACHE_LEN];
         self.pretokenizer.for_each_piece(text, |piece| {
             let bytes = piece.as_bytes();
             if bytes.len() < 3 || bytes.len() > STACK_LIMIT {
-                self.table.encode_into(bytes, &mut scratch, out);
+                self.table.encode_into(bytes, scratch, out);
                 return;
             }
             let h = hash_bytes(bytes);
@@ -618,63 +883,31 @@ impl Bpe {
             }
         });
     }
-
-    fn encode_with_worker(&self, text: &str, worker: &mut BatchWorker) -> Result<Vec<u32>, Error> {
-        let mut out = Vec::with_capacity(text.len() / 3);
-        self.encode_segments(
-            text,
-            self.security.parse_specials,
-            &mut out,
-            |piece, ids| {
-                self.encode_text_worker(piece, worker, ids);
-            },
-        )?;
-        Ok(out)
-    }
-
-    fn encode_text_worker(&self, text: &str, worker: &mut BatchWorker, out: &mut Vec<u32>) {
-        self.pretokenizer.for_each_piece(text, |piece| {
-            let bytes = piece.as_bytes();
-            if bytes.len() < 3 || bytes.len() > STACK_LIMIT {
-                self.table.encode_into(bytes, &mut worker.scratch, out);
-                return;
-            }
-            let h = hash_bytes(bytes);
-            if let Some(id) = self.table.exact_get(bytes, h) {
-                out.push(id);
-                return;
-            }
-            if bytes.len() > INLINE_BYTES {
-                self.table.encode_short(bytes, out);
-                return;
-            }
-            let slot = &mut worker.slots[(h as usize) & (BATCH_CACHE_LEN - 1)];
-            if usize::from(slot.byte_len) == bytes.len() && &slot.bytes[..bytes.len()] == bytes {
-                out.extend_from_slice(&slot.ids[..usize::from(slot.id_len)]);
-                return;
-            }
-            let start = out.len();
-            self.table.encode_short(bytes, out);
-            let produced = out.len() - start;
-            if produced > 0 && produced <= INLINE_IDS {
-                slot.byte_len = bytes.len() as u8;
-                slot.id_len = produced as u8;
-                slot.bytes[..bytes.len()].copy_from_slice(bytes);
-                slot.ids[..produced].copy_from_slice(&out[start..]);
-            }
-        });
-    }
 }
 
 impl Tokenizer for Bpe {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        self.encode_impl(text, self.security.parse_specials)
+        self.encode_parallel(text, 0)
     }
 
     fn encode_batch(&self, texts: &[&str], threads: usize) -> Vec<Result<Vec<u32>, Error>> {
-        parallel::map_with_init(texts, threads, BatchWorker::new, |worker, text| {
-            self.encode_with_worker(text, worker)
-        })
+        if texts.len() == 1 {
+            return vec![self.encode_parallel(texts[0], threads)];
+        }
+        let workers = parallel::worker_count(threads, texts.len().max(1));
+        let shard_large = texts.len() < workers.saturating_mul(2);
+        parallel::map_with_init(
+            texts,
+            threads,
+            || WorkerGuard::acquire(self.model_id),
+            |worker, text| {
+                if shard_large && text.len() >= LARGE_BATCH_ITEM_BYTES {
+                    self.encode_parallel(text, threads)
+                } else {
+                    self.encode_with_worker(text, worker)
+                }
+            },
+        )
     }
 
     fn decode(&self, ids: &[u32]) -> Result<Vec<u8>, Error> {
@@ -964,29 +1197,61 @@ mod tests {
     fn parallel_encoding_matches_for_every_pretokenizer_and_with_specials() {
         let line = "Hello World, it's 2026! naïve café\tlet  x = ab+abc;  <e> 你好 \u{00A0}end\n";
         let text = line.repeat(6000);
+        let single_line = "Hello World, it's 2026! naïve café let x = ab+abc; <e> 你好 end ".repeat(6000);
         let trained = Bpe::train(&text, 400, &["<e>"]).unwrap();
         for pretokenizer in Pretokenizer::ALL {
             let rebuilt = with_pretokenizer(&trained, pretokenizer);
-            for parse_specials in [false, true] {
-                for hidden in [HiddenPolicy::Reject, HiddenPolicy::Strip] {
-                    for fold_spaces in [false, true] {
-                        let model = rebuilt.clone().with_security(Security {
-                            hidden,
-                            parse_specials,
-                            fold_spaces,
-                        });
-                        let expected = model.encode(&text).unwrap();
-                        for threads in [0, 1, 3, 8] {
-                            assert_eq!(
-                                model.encode_parallel(&text, threads).unwrap(),
-                                expected,
-                                "{pretokenizer:?} specials={parse_specials} {hidden:?} \
-                                 fold={fold_spaces} threads={threads}"
-                            );
+            for sample in [&text, &single_line] {
+                for parse_specials in [false, true] {
+                    for hidden in [HiddenPolicy::Reject, HiddenPolicy::Strip] {
+                        for fold_spaces in [false, true] {
+                            let model = rebuilt.clone().with_security(Security {
+                                hidden,
+                                parse_specials,
+                                fold_spaces,
+                            });
+                            let expected = model.encode_parallel(sample, 1).unwrap();
+                            assert_eq!(model.encode(sample).unwrap(), expected);
+                            let mut reused = vec![999u32; 32];
+                            model.encode_into(sample, &mut reused).unwrap();
+                            assert_eq!(reused, expected);
+                            for threads in [0, 1, 3, 8] {
+                                assert_eq!(
+                                    model.encode_parallel(sample, threads).unwrap(),
+                                    expected,
+                                    "{pretokenizer:?} specials={parse_specials} {hidden:?} \
+                                     fold={fold_spaces} threads={threads}"
+                                );
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn parallel_rejection_reports_the_earliest_hidden_character_offset() {
+        let chunk = "plain ascii line for sharding across workers\n".repeat(1200);
+        let mut bad = String::new();
+        bad.push_str(&chunk);
+        let expected_offset = bad.len() + 5;
+        bad.push_str("hello\u{200B}world\n");
+        bad.push_str(&chunk);
+        bad.push_str("later\u{202E}hidden\n");
+        let model = Bpe::train("plain ascii line for sharding across workers\n", 300, &[]).unwrap();
+        let mut out = vec![42u32; 16];
+        let err = model.encode_into(&bad, &mut out).unwrap_err();
+        assert!(out.is_empty());
+        assert!(
+            matches!(
+                err,
+                tok_core::Error::HiddenCharacter {
+                    codepoint: 0x200B,
+                    byte_offset
+                } if byte_offset == expected_offset
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

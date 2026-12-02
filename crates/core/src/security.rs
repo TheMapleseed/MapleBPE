@@ -42,12 +42,42 @@ impl Security {
     /// Apply the hidden-character policy to `text`, then fold space lookalikes
     /// if enabled. Error offsets refer to `text` as given.
     pub fn clean<'a>(&self, text: &'a str) -> Result<Cow<'a, str>, Error> {
-        let checked = hidden::apply(text, self.hidden)?;
+        self.clean_at(text, 0)
+    }
+
+    /// Like [`clean`](Self::clean), adding `byte_base` to any rejected
+    /// character's byte offset so a shard checked in parallel reports its
+    /// offset in the full document.
+    #[inline]
+    pub fn clean_at<'a>(&self, text: &'a str, byte_base: usize) -> Result<Cow<'a, str>, Error> {
+        let checked =
+            hidden::apply(text, self.hidden).map_err(|err| shift_hidden_offset(err, byte_base))?;
         Ok(if self.fold_spaces {
             spaces::fold_cow(checked)
         } else {
             checked
         })
+    }
+}
+
+#[cold]
+fn shift_hidden_offset(err: Error, byte_base: usize) -> Error {
+    match err {
+        Error::HiddenCharacter {
+            codepoint,
+            byte_offset,
+        } => Error::HiddenCharacter {
+            codepoint,
+            byte_offset: byte_base.saturating_add(byte_offset),
+        },
+        Error::CombiningMarkRun {
+            byte_offset,
+            maximum,
+        } => Error::CombiningMarkRun {
+            byte_offset: byte_base.saturating_add(byte_offset),
+            maximum,
+        },
+        other => other,
     }
 }
 

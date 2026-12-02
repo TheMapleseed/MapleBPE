@@ -319,7 +319,64 @@ impl CharTokenizer {
     /// Characters are encoded independently, so large texts are split at any
     /// character boundary. Short inputs are encoded on the calling thread.
     pub fn encode_parallel(&self, text: &str, threads: usize) -> Result<Vec<u32>, Error> {
-        let segments = clean_segments(text, self.security, &self.specials)?;
+        let mut out = Vec::new();
+        self.encode_parallel_into(text, threads, &mut out)?;
+        Ok(out)
+    }
+
+    /// Like [`encode_parallel`](Self::encode_parallel), writing into `out` and
+    /// reusing its existing capacity. On error `out` is left empty.
+    pub fn encode_parallel_into(
+        &self,
+        text: &str,
+        threads: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), Error> {
+        self.encode_impl(text, self.security.parse_specials, threads, out)
+    }
+
+    /// Encode `text` into `out` across all available cores, reusing `out`'s
+    /// existing capacity. On error `out` is left empty.
+    pub fn encode_into(&self, text: &str, out: &mut Vec<u32>) -> Result<(), Error> {
+        self.encode_parallel_into(text, 0, out)
+    }
+
+    /// Every defined token as `(id, bytes)`, in id order.
+    pub fn tokens(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        self.tokens.iter().enumerate().filter_map(|(id, token)| {
+            token
+                .as_deref()
+                .map(|bytes| (u32::try_from(id).unwrap_or(u32::MAX), bytes))
+        })
+    }
+
+    /// Encode `text`, turning special-token strings into ids even when
+    /// [`Security::parse_specials`] is off. Uses all available cores on large
+    /// inputs. Only for text you control.
+    pub fn encode_with_specials(&self, text: &str) -> Result<Vec<u32>, Error> {
+        let mut out = Vec::new();
+        self.encode_impl(text, true, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn encode_impl(
+        &self,
+        text: &str,
+        parse_specials: bool,
+        threads: usize,
+        out: &mut Vec<u32>,
+    ) -> Result<(), Error> {
+        let security = Security {
+            parse_specials,
+            ..self.security
+        };
+        let segments = match clean_segments(text, security, &self.specials) {
+            Ok(segments) => segments,
+            Err(err) => {
+                out.clear();
+                return Err(err);
+            }
+        };
         let text_len: usize = segments
             .iter()
             .map(|segment| match segment {
@@ -328,6 +385,22 @@ impl CharTokenizer {
             })
             .sum();
         let workers = parallel::worker_count(threads, text_len);
+        if workers <= 1 || text_len < parallel::MIN_SHARD_BYTES {
+            out.clear();
+            out.reserve(text_len);
+            for segment in &segments {
+                match segment {
+                    CleanSegment::Text(piece) => {
+                        if let Err(err) = self.encode_chars(piece, out) {
+                            out.clear();
+                            return Err(err);
+                        }
+                    }
+                    CleanSegment::Special(id) => out.push(*id),
+                }
+            }
+            return Ok(());
+        }
         let mut shards: Vec<Result<&str, u32>> = Vec::new();
         for segment in &segments {
             match segment {
@@ -349,46 +422,23 @@ impl CharTokenizer {
                 Err(id) => Ok(vec![id]),
             }
         };
-        let parts = if workers <= 1 || shards.len() <= 1 {
+        let results = if shards.len() <= 1 {
             shards.iter().map(encode).collect::<Vec<_>>()
         } else {
             parallel::map(&shards, threads, encode)
         };
-        let mut out = Vec::with_capacity(text_len);
-        for part in parts {
-            out.extend_from_slice(&part?);
-        }
-        Ok(out)
-    }
-
-    /// Every defined token as `(id, bytes)`, in id order.
-    pub fn tokens(&self) -> impl Iterator<Item = (u32, &[u8])> {
-        self.tokens.iter().enumerate().filter_map(|(id, token)| {
-            token
-                .as_deref()
-                .map(|bytes| (u32::try_from(id).unwrap_or(u32::MAX), bytes))
-        })
-    }
-
-    /// Encode `text`, turning special-token strings into ids even when
-    /// [`Security::parse_specials`] is off. Only for text you control.
-    pub fn encode_with_specials(&self, text: &str) -> Result<Vec<u32>, Error> {
-        self.encode_impl(text, true)
-    }
-
-    fn encode_impl(&self, text: &str, parse_specials: bool) -> Result<Vec<u32>, Error> {
-        let mut ids = Vec::with_capacity(text.len());
-        let security = Security {
-            parse_specials,
-            ..self.security
-        };
-        for segment in clean_segments(text, security, &self.specials)? {
-            match segment {
-                CleanSegment::Text(piece) => self.encode_chars(&piece, &mut ids)?,
-                CleanSegment::Special(id) => ids.push(id),
+        let mut parts = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok(ids) => parts.push(ids),
+                Err(err) => {
+                    out.clear();
+                    return Err(err);
+                }
             }
         }
-        Ok(ids)
+        parallel::flatten_into(&parts, threads, out);
+        Ok(())
     }
 
     fn encode_chars(&self, text: &str, out: &mut Vec<u32>) -> Result<(), Error> {
@@ -412,7 +462,14 @@ impl CharTokenizer {
 
 impl Tokenizer for CharTokenizer {
     fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
-        self.encode_impl(text, self.security.parse_specials)
+        self.encode_parallel(text, 0)
+    }
+
+    fn encode_batch(&self, texts: &[&str], threads: usize) -> Vec<Result<Vec<u32>, Error>> {
+        if texts.len() == 1 {
+            return vec![self.encode_parallel(texts[0], threads)];
+        }
+        parallel::map(texts, threads, |text| self.encode_parallel(text, threads))
     }
 
     fn decode(&self, ids: &[u32]) -> Result<Vec<u8>, Error> {

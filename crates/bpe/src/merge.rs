@@ -225,11 +225,27 @@ struct Node {
     live: bool,
 }
 
+/// Maximum retained capacity in [`Scratch`] before trimming back down so a
+/// single huge pretoken cannot leave megabytes pinned in thread-local storage.
+const MAX_RETAINED_SCRATCH: usize = 4096;
+
 /// Reusable heap buffers for the rare pretokens longer than [`STACK_LIMIT`].
 #[derive(Default)]
 pub(crate) struct Scratch {
     nodes: Vec<Node>,
     heap: BinaryHeap<(Reverse<u32>, Reverse<usize>)>,
+}
+
+impl Scratch {
+    /// Drop oversized buffers accumulated during an unusually long pretoken.
+    pub(crate) fn trim(&mut self) {
+        if self.nodes.capacity() > MAX_RETAINED_SCRATCH {
+            self.nodes = Vec::new();
+        }
+        if self.heap.capacity() > MAX_RETAINED_SCRATCH {
+            self.heap = BinaryHeap::new();
+        }
+    }
 }
 
 /// Byte ids, a flat 2-byte lookup table, and the general pair-to-merge map.

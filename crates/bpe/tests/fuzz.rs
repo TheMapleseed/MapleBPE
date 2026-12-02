@@ -92,11 +92,16 @@ fn parallel_and_batch_encoding_match_sequential() {
         let mut rng = Rng(seed.wrapping_mul(0x51_7CC1_B727_220A) | 1);
         // Long enough that the parallel path shards the text on some seeds.
         let text = random_text(&mut rng, CLEAN, 30_000);
-        let sequential = model.encode(&text).unwrap();
+        let sequential = model.encode_parallel(&text, 1).unwrap();
+        assert_eq!(
+            model.encode(&text).unwrap(),
+            sequential,
+            "seed {seed}: default all-core encode differs from 1-thread"
+        );
         assert_eq!(
             model.encode_parallel(&text, 4).unwrap(),
             sequential,
-            "seed {seed}: parallel differs"
+            "seed {seed}: 4-thread parallel differs from 1-thread"
         );
     }
     let texts: Vec<String> = (1..=32)

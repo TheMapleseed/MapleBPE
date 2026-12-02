@@ -68,9 +68,21 @@ todo-log-simd "single-thread encode speed, attempt 4 (SIMD)" {
 }
 
 todo-log-parked "single-thread encode speed, SIMD parked" {
-    attempt id="simd-parked" status="parked" commit="Remove SIMD crate" {
+    attempt id="simd-parked" status="parked" commit="465bb9c" {
         change "SIMD (NEON/SSE2) scanners removed; the code is kept in git history at 049f922 for later work"
         result "parked until a short-word-safe design (or an A/B that shows a win) exists. Pure Rust scanners are the working baseline again."
         next "retry letters_end only, with a scalar prefix for the first 8 bytes, then A/B against baseline"
+    }
+}
+
+todo-multithreaded "multithreaded default and Rayon scaling unlocked" {
+    status "kept"
+    change "Tokenizer::encode, Bpe::encode_into, Bpe::encode_with_specials, and CharTokenizer::encode/encode_into/encode_with_specials now shard across all cores by default (>= 16 KiB); added encode_parallel_into for zero-alloc buffer reuse; parallelized per-shard hidden-char + space-folding checks with exact document byte-offset preservation; added single-line word-space sharding fallback for Cl100k and Subword; replaced per-split 52 KiB BatchWorker heap allocations with thread-local warm WorkerGuard leases + DocSlot for >= 8 KiB shards; added parallel disjoint-slice flatten_into"
+    paired-results {
+        doc-2_4mb-vs-huggingface ratio="0.49" speedup="2.04x faster"
+        doc-24mb-vs-huggingface ratio="0.42" speedup="2.39x faster"
+        batch-2_4mb-vs-huggingface ratio="0.41" speedup="2.44x faster (up from 1.57x)"
+        batch-24mb-vs-huggingface ratio="0.38" speedup="2.65x faster (up from 2.14x)"
+        batch-vs-tiktoken-rs speedup="15.93x to 19.28x faster"
     }
 }

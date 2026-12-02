@@ -19,7 +19,7 @@ use rayon::{ThreadPool, ThreadPoolBuilder};
 use crate::limits::MAX_THREADS;
 
 /// Smallest text worth splitting across threads.
-const MIN_SHARD_BYTES: usize = 64 * 1024;
+pub const MIN_SHARD_BYTES: usize = 16 * 1024;
 
 /// Number of logical CPUs, at least 1.
 #[must_use]
@@ -82,6 +82,49 @@ where
     run_in_pool(threads, || items.par_iter().map_init(&init, &f).collect())
 }
 
+/// Smallest total element count worth copying in parallel in [`flatten_into`].
+const PARALLEL_FLATTEN_ELEMENTS: usize = 64 * 1024;
+
+/// Copy every slice in `parts` consecutively into `out`, reusing `out`'s
+/// existing capacity and avoiding redundant zeroing of already-initialized
+/// elements. Large outputs are copied into disjoint slices across Rayon workers.
+pub fn flatten_into<T>(parts: &[Vec<T>], threads: usize, out: &mut Vec<T>)
+where
+    T: Copy + Default + Send + Sync,
+{
+    let total: usize = parts.iter().map(Vec::len).sum();
+    if out.len() >= total {
+        out.truncate(total);
+    } else {
+        out.resize(total, T::default());
+    }
+    if total == 0 {
+        return;
+    }
+    let workers = worker_count(threads, parts.len());
+    if total < PARALLEL_FLATTEN_ELEMENTS || workers <= 1 || parts.len() < 2 {
+        let mut dest = out.as_mut_slice();
+        for part in parts {
+            let (head, tail) = dest.split_at_mut(part.len());
+            head.copy_from_slice(part);
+            dest = tail;
+        }
+        return;
+    }
+    let mut slices = Vec::with_capacity(parts.len());
+    let mut dest = out.as_mut_slice();
+    for part in parts {
+        let (head, tail) = dest.split_at_mut(part.len());
+        slices.push((head, part.as_slice()));
+        dest = tail;
+    }
+    run_in_pool(threads, || {
+        slices
+            .into_par_iter()
+            .for_each(|(dst, src)| dst.copy_from_slice(src));
+    });
+}
+
 /// Run `job` on the global pool (`requested == 0`) or on a cached pool with
 /// exactly `requested` threads.
 fn run_in_pool<R: Send>(requested: usize, job: impl FnOnce() -> R + Send) -> R {
@@ -113,7 +156,7 @@ fn sized_pool(size: usize) -> Option<Arc<ThreadPool>> {
 /// Split `text` into at most `parts` pieces, each ending just after a newline
 /// that is followed by a letter or digit.
 ///
-/// Pieces concatenate back to `text`. Texts under 64 KiB are not split.
+/// Pieces concatenate back to `text`. Texts under [`MIN_SHARD_BYTES`] are not split.
 ///
 /// The cut is placed only where the next character is alphanumeric. For the
 /// `Subword`, `Superword`, and `Cl100k` pretokenizers, no match starts before
@@ -129,13 +172,14 @@ pub fn shard_at_newlines(text: &str, parts: usize) -> Vec<&str> {
 /// Split `text` into at most `parts` pieces, each ending just after an ASCII
 /// letter that is followed by a space.
 ///
-/// Pieces concatenate back to `text`. Texts under 64 KiB are not split.
+/// Pieces concatenate back to `text`. Texts under [`MIN_SHARD_BYTES`] are not split.
 ///
-/// For the GPT-2 pattern, every alternative that can contain a letter ends at
-/// the last letter of a run (contractions end in a letter, and ` ?\p{L}+` stops
-/// before a non-letter), and no alternative looks behind. A match therefore
-/// always ends at such a letter and the next one starts at the space, so each
-/// shard pretokenizes to the same pieces as the whole text.
+/// For the `Gpt2`, `Cl100k`, and `Subword` patterns, every alternative that can
+/// contain a letter ends at the last letter of a run (contractions end in a
+/// letter, and letter runs stop before a space), and no alternative looks
+/// behind. A match therefore always ends at such a letter and the next one
+/// starts at the space, so each shard pretokenizes to the same pieces as the
+/// whole text.
 #[must_use]
 pub fn shard_at_word_spaces(text: &str, parts: usize) -> Vec<&str> {
     shard_with(text, parts, next_word_space_cut)
@@ -143,8 +187,8 @@ pub fn shard_at_word_spaces(text: &str, parts: usize) -> Vec<&str> {
 
 /// Split `text` into at most `parts` pieces at character boundaries.
 ///
-/// Pieces concatenate back to `text`. Texts under 64 KiB are not split. This
-/// suits tokenizers with no context across characters, such as a
+/// Pieces concatenate back to `text`. Texts under [`MIN_SHARD_BYTES`] are not
+/// split. This suits tokenizers with no context across characters, such as a
 /// character-level tokenizer.
 #[must_use]
 pub fn shard_at_chars(text: &str, parts: usize) -> Vec<&str> {
@@ -156,7 +200,7 @@ pub fn shard_at_chars(text: &str, parts: usize) -> Vec<&str> {
 /// Split at up to `parts - 1` cuts found by `next_cut`, each searched from an
 /// evenly spaced target.
 fn shard_with(text: &str, parts: usize, next_cut: fn(&str, usize) -> Option<usize>) -> Vec<&str> {
-    // More shards than 64 KiB pieces only adds overhead, and the clamp also
+    // Finer shards than MIN_SHARD_BYTES only add overhead, and the clamp also
     // bounds the allocation below for any `parts` a caller passes.
     let parts = parts.min(text.len() / MIN_SHARD_BYTES);
     if parts <= 1 {
@@ -224,7 +268,8 @@ fn next_word_space_cut(text: &str, from: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::{
-        map, map_with_init, proportional, shard_at_chars, shard_at_newlines, shard_at_word_spaces,
+        MIN_SHARD_BYTES, flatten_into, map, map_with_init, proportional, shard_at_chars,
+        shard_at_newlines, shard_at_word_spaces,
     };
 
     #[test]
@@ -279,12 +324,25 @@ mod tests {
     #[test]
     fn huge_part_counts_do_not_allocate_or_overflow() {
         let text = "word ".repeat(20_000);
-        assert!(shard_at_newlines(&text, usize::MAX).len() <= text.len() / (64 * 1024));
+        assert!(shard_at_newlines(&text, usize::MAX).len() <= text.len() / MIN_SHARD_BYTES);
         assert_eq!(
             proportional(usize::MAX, usize::MAX, usize::MAX),
             Some(usize::MAX)
         );
         assert_eq!(proportional(10, 3, 0), None);
+    }
+
+    #[test]
+    fn flatten_into_reuses_buffers_and_preserves_order() {
+        let parts: Vec<Vec<u32>> = (0..16u32)
+            .map(|chunk| (chunk * 5000..(chunk + 1) * 5000).collect())
+            .collect();
+        let expected: Vec<u32> = (0..80_000).collect();
+        let mut out = vec![999u32; 100_000];
+        flatten_into(&parts, 0, &mut out);
+        assert_eq!(out, expected);
+        flatten_into(&parts[..2], 1, &mut out);
+        assert_eq!(out, (0..10_000).collect::<Vec<u32>>());
     }
 
     #[test]

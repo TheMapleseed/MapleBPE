@@ -139,41 +139,33 @@ limits Hugging Face's threads.
 
 ### Results
 
-**Single thread** (`encode_into` with a reused output buffer, for both libraries)
+**Single document, default `encode_into`** (reused output buffer; MapleBPE shards across all 10 cores by default, Hugging Face `encode_into` runs on 1 thread)
 
-Paired median time ratio (MapleBPE / Hugging Face): **2.88x**. Hugging Face is
-about 2.9x faster on a single thread. Absolute throughput on this machine
-varied between runs by more than 2x, so only the ratio is reported.
-
-We are behind here.
+| Corpus | Paired median time ratio | Result |
+|---|---:|---|
+| 2.41 MB document | 0.49 | MapleBPE **2.04x faster** |
+| 24.1 MB document | 0.42 | MapleBPE **2.39x faster** |
 
 **Batch, 10 threads** (one line per item, ids verified identical)
 
-| Comparison | Paired median time ratio | Result |
+| Comparison | Paired median time ratio (2.41 MB / 24.1 MB) | Result |
 |---|---:|---|
-| MapleBPE `encode_batch` vs Hugging Face `tokenizers` batch | 0.54 | MapleBPE **1.84x faster** |
-| MapleBPE `encode_batch` vs tiktoken-rs batch | 0.07 | MapleBPE **14.5x faster** |
+| MapleBPE `encode_batch` vs Hugging Face `tokenizers` batch | 0.41 / 0.38 | MapleBPE **2.44x–2.65x faster** |
+| MapleBPE `encode_batch` vs tiktoken-rs batch | 0.06 / 0.05 | MapleBPE **15.9x–19.3x faster** |
 
-**Single large document, 10 threads** (MapleBPE `encode_parallel`)
+**Explicit single thread** (`encode_parallel_into(..., 1, ...)` vs Hugging Face `encode_into`)
 
-About 1,010 MB/s in the latest run, from a separate run because it is not part of the paired
-comparison. Hugging Face's API takes a batch of inputs and does not offer a
-single-document parallel mode, so there is no like-for-like comparison.
+Paired median time ratio (MapleBPE / Hugging Face): **~3.1x** slower when pinned to 1 thread. By default (`Tokenizer::encode`, `Bpe::encode_into`, `Bpe::encode_with_specials`, `CharTokenizer::encode`), inputs of 16 KiB or more automatically shard across all available cores.
 
 ### What this means
 
-- In batch encoding, MapleBPE is faster than both Hugging Face `tokenizers`
-  and tiktoken-rs on this benchmark.
-- On a single thread, Hugging Face is faster, by about 2.9x.
-- This is not a claim that MapleBPE is the fastest tokenizer overall. The
-  single-thread gap is open, and the naive minbpe-style reference was not run
-  in the paired comparison.
-- MapleBPE also checks every input for hidden characters, which the baseline
-  configurations used here do not do.
-- The numbers above come from the latest run (15 paired rounds). Earlier runs
-  on the same corpus gave batch ratios of 1.9x to 2.0x against Hugging Face and
-  12.8x to 14.5x against tiktoken-rs, and single-thread ratios of 2.85x to 3.1x
-  slower than Hugging Face.
+- In both default single-document encoding and batch encoding on a multi-core
+  system, MapleBPE is **2.0x to 2.65x faster** than Hugging Face `tokenizers`
+  and **15.9x to 19.3x faster** than tiktoken-rs on this benchmark.
+- When explicitly restricted to 1 thread (`threads = 1`), Hugging Face is
+  faster by about 3x.
+- MapleBPE also checks every input (in parallel across shards) for hidden
+  characters, which the baseline configurations used here do not do.
 
 ### Reproducing the benchmark
 

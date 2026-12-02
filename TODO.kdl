@@ -32,3 +32,11 @@ todo "single-thread encode speed" {
         result "neutral in an interleaved A/B (163-170 vs 157-170 MB/s)"
     }
 }
+
+// Attempt log, continued. Each entry is recorded before the next attempt.
+todo-log "single-thread encode speed, continued" {
+    attempt id="ascii-other-table" status="reverted" commit="none" {
+        change "is_ascii_other from a branch chain to a 256-entry const table"
+        result "slower in 3 of 3 interleaved pairs: 235/250/239 MB/s against 253/253/260 MB/s; reverted"
+    }
+}

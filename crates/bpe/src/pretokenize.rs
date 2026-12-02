@@ -21,7 +21,7 @@ use std::sync::OnceLock;
 use fancy_regex::Regex;
 use tok_core::Error;
 
-const SUBWORD_PATTERN: &str = concat!(
+pub(crate) const SUBWORD_PATTERN: &str = concat!(
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
     r"|\p{N}",
@@ -31,17 +31,17 @@ const SUBWORD_PATTERN: &str = concat!(
     r"|\s+",
 );
 
-const SUPERWORD_PATTERN: &str = concat!(
+pub(crate) const SUPERWORD_PATTERN: &str = concat!(
     r"\p{N}",
     r"| ?[^\s\p{L}\p{M}\p{N}']+[\r\n/]*",
     r"|\s*[\r\n]+",
     r"| +(?!\S)",
 );
 
-const GPT2_PATTERN: &str =
+pub(crate) const GPT2_PATTERN: &str =
     r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
-const CL100K_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+pub(crate) const CL100K_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 type Compiled = Result<Regex, String>;
 
@@ -100,8 +100,17 @@ impl Pretokenizer {
         }
     }
 
-    /// Split `text` into pieces. The pieces concatenate back to `text`.
+    /// Split `text` into pieces using the byte-accelerated scanner. The pieces
+    /// concatenate back to `text` and match [`Self::split_regex`] exactly.
     pub fn split(self, text: &str) -> Result<Vec<&str>, Error> {
+        let mut pieces = Vec::with_capacity(text.len() / 4);
+        self.for_each_piece(text, |piece| pieces.push(piece));
+        Ok(pieces)
+    }
+
+    /// Split `text` by running [`Self::pattern`] through the `fancy-regex`
+    /// engine directly. Produces the exact same pieces as [`Self::split`].
+    pub fn split_regex(self, text: &str) -> Result<Vec<&str>, Error> {
         let regex = self.regex()?;
         let mut pieces = Vec::new();
         let mut last = 0;
@@ -119,6 +128,18 @@ impl Pretokenizer {
             pieces.push(&text[last..]);
         }
         Ok(pieces)
+    }
+
+    /// Call `emit` with each piece of `text`, in order, without allocating a
+    /// slice vector.
+    #[inline]
+    pub(crate) fn for_each_piece<'a>(self, text: &'a str, emit: impl FnMut(&'a str)) {
+        match self {
+            Pretokenizer::Cl100k => crate::cl100k::split(text, emit),
+            Pretokenizer::Gpt2 => crate::scanners::split_gpt2(text, emit),
+            Pretokenizer::Subword => crate::scanners::split_subword(text, emit),
+            Pretokenizer::Superword => crate::scanners::split_superword(text, emit),
+        }
     }
 
     fn regex(self) -> Result<&'static Regex, Error> {
@@ -146,7 +167,9 @@ mod tests {
 
     fn expect(kind: Pretokenizer, text: &str, pieces: &[&str]) {
         let got = kind.split(text).unwrap();
+        let via_regex = kind.split_regex(text).unwrap();
         assert_eq!(got, pieces, "{kind:?} split of {text:?}");
+        assert_eq!(got, via_regex, "{kind:?} scanner vs regex on {text:?}");
         assert_eq!(got.concat(), text, "pieces must cover {text:?}");
     }
 
@@ -177,7 +200,6 @@ mod tests {
 
     #[test]
     fn combining_marks_stay_inside_their_word() {
-        // "e" followed by U+0301 COMBINING ACUTE ACCENT, then "x".
         expect(Subword, "e\u{301}x", &["e\u{301}x"]);
         expect(Superword, "e\u{301}x", &["e\u{301}x"]);
     }

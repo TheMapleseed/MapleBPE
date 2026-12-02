@@ -24,7 +24,7 @@ use tok_core::limits::{
 use tok_core::special::validate_contents;
 use tok_core::{Error, HiddenPolicy, Security, SpecialToken, hidden, parallel};
 
-use crate::merge::MergeTable;
+use crate::merge::{MergeTable, Scratch};
 use crate::model::{Bpe, Merge, Parts};
 use crate::pretokenize::Pretokenizer;
 
@@ -515,16 +515,26 @@ fn shard_count(text: &str) -> usize {
 /// Split one shard with `pretokenizer` and count each distinct piece.
 fn count_pieces(shard: &str, pretokenizer: Pretokenizer) -> Result<HashMap<&str, u64>, Error> {
     let mut counts: HashMap<&str, u64> = HashMap::new();
-    for piece in pretokenizer.split(shard)? {
+    let mut overflow = false;
+    pretokenizer.for_each_piece(shard, |piece| {
+        if overflow {
+            return;
+        }
         let slot = counts.entry(piece).or_insert(0);
-        *slot = slot.checked_add(1).ok_or(Error::CountOverflow)?;
+        match slot.checked_add(1) {
+            Some(next) => *slot = next,
+            None => overflow = true,
+        }
+    });
+    if overflow {
+        return Err(Error::CountOverflow);
     }
     Ok(counts)
 }
 
 /// Split `text` with `pretokenizer`, count each distinct piece, and encode
-/// each piece with `table`. Counting and encoding run across `threads`.
-/// `BTreeMap` keeps word order deterministic.
+/// each piece with `table`. Counting and encoding run across `threads` on
+/// Rayon. `BTreeMap` keeps word order deterministic.
 fn build_state(
     text: &str,
     pretokenizer: Pretokenizer,
@@ -543,9 +553,16 @@ fn build_state(
     }
 
     let entries: Vec<(&str, u64)> = frequencies.into_iter().collect();
-    let encoded = parallel::map(&entries, threads, |&(piece, _)| {
-        table.encode(piece.as_bytes())
-    });
+    let encoded = parallel::map_with_init(
+        &entries,
+        threads,
+        Scratch::default,
+        |scratch, &(piece, _)| {
+            let mut ids = Vec::with_capacity(piece.len());
+            table.encode_into(piece.as_bytes(), scratch, &mut ids);
+            ids
+        },
+    );
 
     let mut words = Vec::with_capacity(entries.len());
     let mut pairs = Pairs::new();

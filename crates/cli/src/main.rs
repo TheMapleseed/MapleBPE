@@ -15,7 +15,24 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match args::parse(&raw).and_then(commands::run) {
+    let parsed = match args::parse(&raw) {
+        Ok(command) => command,
+        Err(failure) => {
+            eprintln!("error: {failure}");
+            return ExitCode::from(failure.exit_code());
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match runtime.block_on(commands::run(parsed)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
             eprintln!("error: {failure}");

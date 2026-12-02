@@ -192,10 +192,11 @@ fn recover_split(bytes: &[u8], rank: u32, by_bytes: &HashMap<&[u8], u32>) -> Opt
         let mut lowest: Option<(u32, usize)> = None;
         for i in 0..cuts.len() - 2 {
             let joined = &bytes[cuts[i]..cuts[i + 2]];
-            if let Some(&joined_rank) = by_bytes.get(joined) {
-                if joined_rank < rank && lowest.is_none_or(|(best, _)| joined_rank < best) {
-                    lowest = Some((joined_rank, i));
-                }
+            if let Some(&joined_rank) = by_bytes.get(joined)
+                && joined_rank < rank
+                && lowest.is_none_or(|(best, _)| joined_rank < best)
+            {
+                lowest = Some((joined_rank, i));
             }
         }
         let Some((_, i)) = lowest else { break };

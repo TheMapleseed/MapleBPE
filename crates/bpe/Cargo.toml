@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 tok-core.workspace = true
 fancy-regex.workspace = true
+regex-syntax.workspace = true
 
 [lints]
 workspace = true

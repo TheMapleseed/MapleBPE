@@ -24,9 +24,14 @@ mod file;
 mod kdl;
 mod model_kdl;
 
+pub mod async_io;
 pub mod hf;
 pub mod tiktoken;
 
+pub use async_io::{
+    atomic_write_async, encode_batch_async, encode_bpe_async, load_async, read_files_concurrently,
+    read_limited_async, read_model_file_async, save_bpe_async, save_char_async,
+};
 pub use file::{atomic_write, read_limited, read_model_file};
 pub use model_kdl::{
     BPE_VERSION, CHAR_VERSION, bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl,

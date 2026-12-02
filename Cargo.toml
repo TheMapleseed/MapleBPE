@@ -11,7 +11,7 @@ resolver = "3"
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 publish = false
 license = "GPL-3.0-or-later"
 
@@ -21,7 +21,10 @@ tok-bpe = { path = "crates/bpe" }
 tok-char = { path = "crates/char" }
 tok-formats = { path = "crates/formats" }
 fancy-regex = "0.20.2"
+rayon = "1.12"
+regex-syntax = "0.8"
 serde_json = "1"
+tokio = { version = "1.54", features = ["fs", "io-std", "io-util", "macros", "rt-multi-thread", "sync"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

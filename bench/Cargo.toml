@@ -1,0 +1,25 @@
+[package]
+name = "tok-bench"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Encoding benchmarks comparing tok-bpe with tiktoken-rs, Hugging Face tokenizers, and a naive reference"
+publish = false
+
+# Not part of the main workspace: the reference crates are benchmarking
+# dependencies only and do not belong in the library build.
+[workspace]
+
+[dependencies]
+tok-core = { path = "../crates/core" }
+tok-bpe = { path = "../crates/bpe" }
+tok-formats = { path = "../crates/formats" }
+tiktoken-rs = "0.12.1"
+tokenizers = { version = "1.0.0-rc.5", features = ["regex"] }
+rustc-hash = "2.1.3"
+base64 = "0.22"
+fancy-regex = "0.20.2"
+
+[profile.release]
+debug = false

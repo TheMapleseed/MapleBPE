@@ -12,6 +12,7 @@ tok-core.workspace = true
 tok-bpe.workspace = true
 tok-char.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

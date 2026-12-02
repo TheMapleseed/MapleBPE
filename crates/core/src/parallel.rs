@@ -1,11 +1,14 @@
-//! Deterministic multithreading helpers.
+//! Deterministic work-stealing multithreading helpers powered by Rayon.
 //!
-//! Every helper here returns the same result regardless of thread count.
-//! Work is split into contiguous chunks and joined in order, so parallel
-//! output is identical to sequential output.
+//! Every helper here returns the exact same result regardless of thread count.
+//! Rayon's indexed parallel iterators steal work dynamically across uneven
+//! inputs while collecting outputs strictly in input order.
 
 use std::num::NonZero;
 use std::thread;
+
+use rayon::ThreadPoolBuilder;
+use rayon::prelude::*;
 
 use crate::limits::MAX_THREADS;
 
@@ -25,10 +28,11 @@ pub fn worker_count(requested: usize, items: usize) -> usize {
     wanted.clamp(1, MAX_THREADS).min(items.max(1))
 }
 
-/// Apply `f` to every item across up to `threads` workers.
+/// Apply `f` to every item across up to `threads` Rayon workers.
 ///
-/// Results are returned in input order. If a worker panics, the panic is
-/// re-raised on the calling thread.
+/// When `threads == 0`, work runs on Rayon's shared work-stealing pool with
+/// zero thread-spawn overhead. Results are returned in input order. If a
+/// worker panics, Rayon propagates the panic to the calling thread.
 pub fn map<T, R, F>(items: &[T], threads: usize, f: F) -> Vec<R>
 where
     T: Sync,
@@ -39,23 +43,42 @@ where
     if workers <= 1 || items.len() < 2 {
         return items.iter().map(f).collect();
     }
-    let chunk = items.len().div_ceil(workers);
-    thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
-            .map(|part| {
-                let f = &f;
-                scope.spawn(move || part.iter().map(f).collect::<Vec<R>>())
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| match handle.join() {
-                Ok(results) => results,
-                Err(panic) => std::panic::resume_unwind(panic),
-            })
-            .collect()
+    run_in_pool(threads, workers, || items.par_iter().map(&f).collect())
+}
+
+/// Apply `f` to every item across up to `threads` Rayon workers, giving each
+/// split its own reusable per-worker state created by `init`.
+///
+/// Useful for amortizing scratch buffers and caches across thousands of items
+/// without synchronization. Results are returned in input order.
+pub fn map_with_init<T, S, R, Init, F>(items: &[T], threads: usize, init: Init, f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    Init: Fn() -> S + Sync + Send,
+    F: Fn(&mut S, &T) -> R + Sync,
+{
+    let workers = worker_count(threads, items.len());
+    if workers <= 1 || items.len() < 2 {
+        let mut state = init();
+        return items.iter().map(|item| f(&mut state, item)).collect();
+    }
+    run_in_pool(threads, workers, || {
+        items.par_iter().map_init(&init, &f).collect()
     })
+}
+
+fn run_in_pool<R: Send>(requested: usize, workers: usize, job: impl FnOnce() -> R + Send) -> R {
+    let global = rayon::current_num_threads();
+    if (requested == 0 && global <= MAX_THREADS) || workers == global {
+        return job();
+    }
+    match ThreadPoolBuilder::new().num_threads(workers).build() {
+        Ok(pool) => pool.install(job),
+        // Fall back to the global pool rather than panicking if the OS refuses
+        // to spawn a fresh pool under heavy resource pressure.
+        Err(_) => job(),
+    }
 }
 
 /// Split `text` into at most `parts` pieces, each ending just after a newline
@@ -64,11 +87,11 @@ where
 /// Pieces concatenate back to `text`. Texts under 64 KiB are not split.
 ///
 /// The cut is placed only where the next character is alphanumeric. For the
-/// `Subword` and `Superword` pretokenizers, which training uses, no match
-/// starts before such a newline and continues past it, so pretokenizing each
-/// shard gives the same pieces as pretokenizing the whole text. (The GPT-2
-/// pattern has a lookahead that can see across a cut, so it is not covered;
-/// training never uses it.)
+/// `Subword`, `Superword`, and `Cl100k` pretokenizers, no match starts before
+/// such a newline and continues past it, so pretokenizing each shard gives the
+/// same pieces as pretokenizing the whole text. (The GPT-2 pattern has a
+/// lookahead without an earlier newline branch that can see across a cut, so
+/// it is not covered.)
 #[must_use]
 pub fn shard_at_newlines(text: &str, parts: usize) -> Vec<&str> {
     if parts <= 1 || text.len() < MIN_SHARD_BYTES {
@@ -113,7 +136,7 @@ fn next_cut(text: &str, from: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{map, shard_at_newlines};
+    use super::{map, map_with_init, shard_at_newlines};
 
     #[test]
     fn map_preserves_order_for_any_thread_count() {
@@ -124,6 +147,19 @@ mod tests {
                 map(&items, threads, |x| x * x),
                 expected,
                 "threads={threads}"
+            );
+            assert_eq!(
+                map_with_init(
+                    &items,
+                    threads,
+                    || 0u64,
+                    |acc, x| {
+                        *acc = acc.wrapping_add(1);
+                        x * x
+                    }
+                ),
+                expected,
+                "map_with_init threads={threads}"
             );
         }
     }

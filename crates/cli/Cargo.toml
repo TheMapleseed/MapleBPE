@@ -16,6 +16,7 @@ tok-core.workspace = true
 tok-bpe.workspace = true
 tok-char.workspace = true
 tok-formats.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

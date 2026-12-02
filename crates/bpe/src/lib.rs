@@ -10,8 +10,8 @@
 //! The recommended [`Config::new`] uses this schedule.
 //! [`Transition::Never`] gives plain BPE.
 //!
-//! Training and batch encoding use multiple threads, and results do not
-//! depend on the thread count.
+//! Training, batch encoding, and [`Bpe::encode_parallel`] use Rayon's
+//! work-stealing thread pool, and results do not depend on the thread count.
 //!
 //! ```
 //! use tok_bpe::{Bpe, Tokenizer};
@@ -24,9 +24,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod cl100k;
+mod classes;
 mod merge;
 mod model;
 mod pretokenize;
+mod scanners;
 mod train;
 
 pub use model::{Bpe, Merge, Parts};

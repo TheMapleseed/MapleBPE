@@ -34,14 +34,13 @@ pub fn encode(bytes: &[u8]) -> String {
 
 /// Decode padded base64 strictly.
 pub fn decode(text: &str) -> Result<Vec<u8>, Error> {
-    let bytes = text.as_bytes();
-    if bytes.len() % 4 != 0 {
+    let (groups, remainder) = text.as_bytes().as_chunks::<4>();
+    if !remainder.is_empty() {
         return Err(invalid("length is not a multiple of four"));
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    let groups = bytes.len() / 4;
-    for (index, group) in bytes.chunks_exact(4).enumerate() {
-        let last = index + 1 == groups;
+    let mut out = Vec::with_capacity(groups.len() * 3);
+    for (index, group) in groups.iter().enumerate() {
+        let last = index + 1 == groups.len();
         let pad = group.iter().rev().take_while(|&&b| b == b'=').count();
         if pad > 0 && (!last || pad > 2) {
             return Err(invalid("misplaced padding"));

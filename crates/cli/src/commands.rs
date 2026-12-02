@@ -1,7 +1,10 @@
-//! Runs parsed commands.
+//! Runs parsed commands on Tokio (for concurrent async I/O) and Rayon (for
+//! parallel CPU tokenization and training).
 
-use std::io::{Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+
+use tokio::io::AsyncReadExt;
 
 use tok_bpe::{Bpe, Config as BpeConfig, Training};
 use tok_char::{CharTokenizer, Config as CharConfig};
@@ -15,91 +18,135 @@ use crate::args::{
 };
 
 /// Execute `command`.
-pub fn run(command: Command) -> Result<(), Fail> {
+pub async fn run(command: Command) -> Result<(), Fail> {
     match command {
         Command::Help => {
             print!("{}", crate::args::USAGE);
             Ok(())
         }
-        Command::Train(args) => train(args),
-        Command::CharTrain(args) => char_train(args),
-        Command::Encode(args) => encode(args),
-        Command::Decode(args) => decode(args),
-        Command::Vocab(args) => vocab(args),
-        Command::Import(args) => import(args),
-        Command::Export(args) => export(args),
+        Command::Train(args) => train(args).await,
+        Command::CharTrain(args) => char_train(args).await,
+        Command::Encode(args) => encode(args).await,
+        Command::Decode(args) => decode(args).await,
+        Command::Vocab(args) => vocab(args).await,
+        Command::Import(args) => import(args).await,
+        Command::Export(args) => export(args).await,
     }
 }
 
-fn train(args: TrainArgs) -> Result<(), Fail> {
-    let text = read_corpus(&args.files)?;
-    let specials: Vec<&str> = args.specials.iter().map(String::as_str).collect();
-    let config = BpeConfig {
-        vocab_size: args.vocab_size,
-        special_tokens: &specials,
-        transition: args.transition,
-        hidden: args.hidden,
-        threads: args.threads,
-    };
-    let trained = Bpe::train_with(&text, &config)?;
-    tok_formats::save_bpe(&args.output, &trained.model)?;
-    report_bpe(&trained, &args.output);
+async fn train(args: TrainArgs) -> Result<(), Fail> {
+    let text = read_corpus(&args.files).await?;
+    let TrainArgs {
+        vocab_size,
+        output,
+        specials,
+        transition,
+        hidden,
+        threads,
+        ..
+    } = args;
+
+    let trained = blocking(move || {
+        let special_refs: Vec<&str> = specials.iter().map(String::as_str).collect();
+        let config = BpeConfig {
+            vocab_size,
+            special_tokens: &special_refs,
+            transition,
+            hidden,
+            threads,
+        };
+        Bpe::train_with(&text, &config)
+    })
+    .await?;
+
+    tok_formats::save_bpe_async(&output, &trained.model).await?;
+    report_bpe(&trained, &output);
     Ok(())
 }
 
-fn char_train(args: CharTrainArgs) -> Result<(), Fail> {
-    let text = read_corpus(&args.files)?;
-    let specials: Vec<&str> = args.specials.iter().map(String::as_str).collect();
-    let unk = match &args.unk {
-        Unk::Default => Some(tok_char::DEFAULT_UNK),
-        Unk::Text(text) => Some(text.as_str()),
-        Unk::Off => None,
-    };
-    let config = CharConfig {
-        vocab_size: args.vocab_size,
-        special_tokens: &specials,
+async fn char_train(args: CharTrainArgs) -> Result<(), Fail> {
+    let text = read_corpus(&args.files).await?;
+    let CharTrainArgs {
+        vocab_size,
+        output,
+        specials,
         unk,
-        hidden: args.hidden,
-        threads: args.threads,
-    };
-    let model = CharTokenizer::train(&text, &config)?;
-    tok_formats::save_char(&args.output, &model)?;
+        hidden,
+        threads,
+        ..
+    } = args;
+
+    let model = blocking(move || {
+        let special_refs: Vec<&str> = specials.iter().map(String::as_str).collect();
+        let unk_str = match &unk {
+            Unk::Default => Some(tok_char::DEFAULT_UNK),
+            Unk::Text(value) => Some(value.as_str()),
+            Unk::Off => None,
+        };
+        let config = CharConfig {
+            vocab_size,
+            special_tokens: &special_refs,
+            unk: unk_str,
+            hidden,
+            threads,
+        };
+        CharTokenizer::train(&text, &config)
+    })
+    .await?;
+
+    tok_formats::save_char_async(&output, &model).await?;
     eprintln!(
         "vocab size {}\nspecials {}\nunknown token {}\nwrote {}",
         model.vocab_size(),
         model.special_tokens().len(),
         model.unk_text().unwrap_or("none"),
-        args.output.display()
+        output.display()
     );
     Ok(())
 }
 
-fn encode(args: EncodeArgs) -> Result<(), Fail> {
-    let loaded = tok_formats::load(&args.model)?;
-    let tokenizer = as_tokenizer(&loaded);
-    let text = match args.input {
-        Input::Batch(path) => return encode_batch(tokenizer, &path),
-        Input::Stdin => read_stdin_text()?,
-        Input::Text(text) => text,
-        Input::File(path) => read_text(&path)?,
-        Input::Ids(_) => {
-            return Err(Fail::Usage("encode does not take --ids".to_owned()));
+async fn encode(args: EncodeArgs) -> Result<(), Fail> {
+    match args.input {
+        Input::Batch(path) => encode_batch(&args.model, &path).await,
+        Input::Ids(_) => Err(Fail::Usage("encode does not take --ids".to_owned())),
+        Input::File(path) => {
+            let (loaded, text) = tokio::try_join!(load_model(&args.model), read_text(&path))?;
+            let ids = encode_loaded(loaded, text).await?;
+            write_single_line(&ids)
         }
-    };
-    let ids = tokenizer.encode(&text)?;
-    let mut out = std::io::stdout().lock();
-    write_ids(&mut out, &ids)?;
-    out.flush()?;
-    Ok(())
+        Input::Stdin => {
+            let (loaded, text) = tokio::try_join!(load_model(&args.model), read_stdin_text())?;
+            let ids = encode_loaded(loaded, text).await?;
+            write_single_line(&ids)
+        }
+        Input::Text(text) => {
+            let loaded = load_model(&args.model).await?;
+            let ids = encode_loaded(loaded, text).await?;
+            write_single_line(&ids)
+        }
+    }
 }
 
-/// Encode each line of `path` separately, across worker threads. Output
-/// order follows the input.
-fn encode_batch(tokenizer: &dyn Tokenizer, path: &Path) -> Result<(), Fail> {
-    let text = read_text(path)?;
-    let lines: Vec<&str> = text.lines().collect();
-    let results = tokenizer.encode_batch(&lines, 0);
-    let mut out = std::io::stdout().lock();
+async fn encode_loaded(loaded: Loaded, text: String) -> Result<Vec<u32>, Fail> {
+    blocking(move || match loaded {
+        Loaded::Bpe(model) => model.encode_parallel(&text, 0),
+        Loaded::Char(model) => model.encode(&text),
+    })
+    .await
+}
+
+/// Encode each line of `path` separately across Rayon workers while overlapping
+/// model load with input reading on Tokio. Output order follows the input.
+async fn encode_batch(model_path: &Path, path: &Path) -> Result<(), Fail> {
+    let (loaded, text) = tokio::try_join!(load_model(model_path), read_text(path))?;
+    let results = blocking(move || {
+        let lines: Vec<&str> = text.lines().collect();
+        Ok(as_tokenizer(&loaded).encode_batch(&lines, 0))
+    })
+    .await?;
+
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
     for (number, result) in results.into_iter().enumerate() {
         let ids = result
             .map_err(|error| Fail::Failed(Error::Model(format!("line {}: {error}", number + 1))))?;
@@ -109,27 +156,27 @@ fn encode_batch(tokenizer: &dyn Tokenizer, path: &Path) -> Result<(), Fail> {
     Ok(())
 }
 
-fn decode(args: DecodeArgs) -> Result<(), Fail> {
-    let loaded = tok_formats::load(&args.model)?;
-    let raw = match args.input {
-        Input::Stdin => read_stdin_text()?,
-        Input::Ids(text) => text,
-        Input::File(path) => read_text(&path)?,
+async fn decode(args: DecodeArgs) -> Result<(), Fail> {
+    let (loaded, raw) = match args.input {
+        Input::Stdin => tokio::try_join!(load_model(&args.model), read_stdin_text())?,
+        Input::Ids(text) => (load_model(&args.model).await?, text),
+        Input::File(path) => tokio::try_join!(load_model(&args.model), read_text(&path))?,
         Input::Text(_) | Input::Batch(_) => {
             return Err(Fail::Usage("decode takes --ids or --file".to_owned()));
         }
     };
     let ids = parse_ids(&raw)?;
-    let bytes = as_tokenizer(&loaded).decode(&ids)?;
+    let bytes = blocking(move || as_tokenizer(&loaded).decode(&ids)).await?;
     let mut out = std::io::stdout().lock();
     out.write_all(&bytes)?;
     out.flush()?;
     Ok(())
 }
 
-fn vocab(args: VocabArgs) -> Result<(), Fail> {
-    let loaded = tok_formats::load(&args.model)?;
-    let mut out = std::io::stdout().lock();
+async fn vocab(args: VocabArgs) -> Result<(), Fail> {
+    let loaded = load_model(&args.model).await?;
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
     match &loaded {
         Loaded::Bpe(model) => {
             writeln!(
@@ -185,52 +232,78 @@ fn vocab(args: VocabArgs) -> Result<(), Fail> {
             }
         }
     }
+    out.flush()?;
     Ok(())
 }
 
-fn import(args: ImportArgs) -> Result<(), Fail> {
-    let text = tok_formats::read_model_file(&args.input)?;
-    let model = match args.format {
-        Format::Hf => tok_formats::hf::import(&text)?,
+async fn import(args: ImportArgs) -> Result<(), Fail> {
+    let text = tok_formats::read_model_file_async(&args.input).await?;
+    let ImportArgs {
+        format,
+        output,
+        pretokenizer,
+        specials,
+        ..
+    } = args;
+
+    let model = match format {
+        Format::Hf => blocking(move || tok_formats::hf::import(&text)).await?,
         Format::Tiktoken => {
-            let pretokenizer = args
-                .pretokenizer
-                .ok_or_else(|| Fail::Usage("--pretokenizer is required".to_owned()))?;
-            let specials = args
-                .specials
+            let pretokenizer =
+                pretokenizer.ok_or_else(|| Fail::Usage("--pretokenizer is required".to_owned()))?;
+            let specials: Vec<tok_core::SpecialToken> = specials
                 .into_iter()
                 .map(|(content, id)| tok_core::SpecialToken { id, content })
                 .collect();
-            tok_formats::tiktoken::import(&text, pretokenizer, specials)?
+            blocking(move || tok_formats::tiktoken::import(&text, pretokenizer, specials)).await?
         }
     };
-    tok_formats::save_bpe(&args.output, &model)?;
-    report_bpe_model(&model, &args.output);
+    tok_formats::save_bpe_async(&output, &model).await?;
+    report_bpe_model(&model, &output);
     Ok(())
 }
 
-fn export(args: ExportArgs) -> Result<(), Fail> {
-    let loaded = tok_formats::load(&args.model)?;
+async fn export(args: ExportArgs) -> Result<(), Fail> {
+    let loaded = load_model(&args.model).await?;
     let Loaded::Bpe(model) = loaded else {
         return Err(Fail::Usage(
             "only byte-level BPE models can be exported".to_owned(),
         ));
     };
-    let text = match args.format {
-        Format::Hf => tok_formats::hf::export(&model)?,
-        Format::Tiktoken => {
-            let text = tok_formats::tiktoken::export(&model)?;
-            eprintln!(
-                "note: tiktoken files hold no pretokenizer or specials; record `{}` and {} special token(s) separately",
-                model.pretokenizer().name(),
-                model.special_tokens().len()
-            );
-            text
-        }
-    };
-    tok_formats::atomic_write(&args.output, &text)?;
-    eprintln!("wrote {}", args.output.display());
+    let format = args.format;
+    let output = args.output;
+    let pretokenizer_name = model.pretokenizer().name();
+    let special_count = model.special_tokens().len();
+
+    let text = blocking(move || match format {
+        Format::Hf => tok_formats::hf::export(&model),
+        Format::Tiktoken => tok_formats::tiktoken::export(&model),
+    })
+    .await?;
+
+    if format == Format::Tiktoken {
+        eprintln!(
+            "note: tiktoken files hold no pretokenizer or specials; record `{pretokenizer_name}` and {special_count} special token(s) separately"
+        );
+    }
+    tok_formats::atomic_write_async(&output, &text).await?;
+    eprintln!("wrote {}", output.display());
     Ok(())
+}
+
+async fn load_model(path: &Path) -> Result<Loaded, Fail> {
+    Ok(tok_formats::load_async(path).await?)
+}
+
+async fn blocking<T, F>(job: F) -> Result<T, Fail>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, Error> + Send + 'static,
+{
+    let outcome = tokio::task::spawn_blocking(job)
+        .await
+        .map_err(|_| Fail::Failed(Error::Internal("worker task panicked")))?;
+    Ok(outcome?)
 }
 
 fn as_tokenizer(loaded: &Loaded) -> &dyn Tokenizer {
@@ -269,24 +342,28 @@ fn write_specials(out: &mut impl Write, specials: &[tok_core::SpecialToken]) -> 
     Ok(())
 }
 
-/// Read training files, or stdin when there are none. Files are joined with
-/// a newline between them.
-fn read_corpus(files: &[PathBuf]) -> Result<String, Fail> {
+/// Read training files concurrently on Tokio, or stdin when none are given.
+/// Files are joined with a newline in argument order.
+async fn read_corpus(files: &[PathBuf]) -> Result<String, Fail> {
     if files.is_empty() {
-        return read_stdin_text();
+        return read_stdin_text().await;
     }
-    let mut combined = String::new();
-    for (index, path) in files.iter().enumerate() {
+    let parts = tok_formats::read_files_concurrently(files, u64::MAX).await?;
+    let total_len: usize = parts.iter().map(String::len).sum::<usize>() + parts.len();
+    let mut combined = String::with_capacity(total_len);
+    for (index, part) in parts.into_iter().enumerate() {
         if index > 0 {
             combined.push('\n');
         }
-        combined.push_str(&read_text(path)?);
+        combined.push_str(&part);
     }
     Ok(combined)
 }
 
-fn read_text(path: &Path) -> Result<String, Fail> {
-    let bytes = std::fs::read(path).map_err(|source| Fail::Failed(io_at(path, source)))?;
+async fn read_text(path: &Path) -> Result<String, Fail> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|source| Fail::Failed(io_at(path, source)))?;
     String::from_utf8(bytes).map_err(|_| {
         Fail::Failed(Error::Model(format!(
             "{} is not valid UTF-8",
@@ -295,22 +372,46 @@ fn read_text(path: &Path) -> Result<String, Fail> {
     })
 }
 
-fn read_stdin_text() -> Result<String, Fail> {
+async fn read_stdin_text() -> Result<String, Fail> {
     let mut buf = Vec::new();
-    std::io::stdin().read_to_end(&mut buf)?;
+    tokio::io::stdin().read_to_end(&mut buf).await?;
     String::from_utf8(buf)
         .map_err(|_| Fail::Failed(Error::Model("stdin is not valid UTF-8".to_owned())))
 }
 
-fn write_ids(out: &mut impl Write, ids: &[u32]) -> Result<(), Fail> {
-    for (index, id) in ids.iter().enumerate() {
-        if index > 0 {
-            write!(out, " ")?;
-        }
-        write!(out, "{id}")?;
-    }
-    writeln!(out)?;
+fn write_single_line(ids: &[u32]) -> Result<(), Fail> {
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
+    write_ids(&mut out, ids)?;
+    out.flush()?;
     Ok(())
+}
+
+fn write_ids(out: &mut impl Write, ids: &[u32]) -> Result<(), Fail> {
+    let mut digits = [0u8; 10];
+    for (index, &id) in ids.iter().enumerate() {
+        if index > 0 {
+            out.write_all(b" ")?;
+        }
+        out.write_all(format_u32(id, &mut digits))?;
+    }
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
+#[inline]
+fn format_u32(mut value: u32, buf: &mut [u8; 10]) -> &[u8] {
+    if value == 0 {
+        buf[9] = b'0';
+        return &buf[9..];
+    }
+    let mut pos = 10;
+    while value > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    &buf[pos..]
 }
 
 fn parse_ids(text: &str) -> Result<Vec<u32>, Fail> {

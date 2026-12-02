@@ -49,8 +49,20 @@ todo-log-next "single-thread encode speed, attempt 3" {
 }
 
 todo-log-simd "single-thread encode speed, attempt 4 (SIMD)" {
-    attempt id="simd-tok-crate" status="pending-ab" commit="see git log: simd-tok-crate" {
-        change "new crate tok-simd: NEON (aarch64) and SSE2 (x86_64) run scanners for letters, other, and visible ASCII, with scalar reference and tests; wired into bpe scan.rs (ascii_letters_end, run_other) and core hidden.rs (skip_visible_ascii); unsafe confined to tok-simd"
-        result "tests pass on aarch64 (exhaustive byte/position check against scalar); clippy -D warnings clean on aarch64 and x86_64 targets; x86_64 tests not run (no x86_64 runtime here). single bench run: 2.97x slower than Hugging Face (baseline 2.91x). Interleaved A/B not yet measured; revert if it does not beat 61538ed-era code in paired runs."
+    attempt id="simd-tok-crate" status="crate-kept-unwired" commit="049f922 (wiring reverted in the next commit)" {
+        change "new crate tok-simd: NEON (aarch64) and SSE2 (x86_64) run scanners for letters, other, and visible ASCII, with scalar reference and tests; unsafe confined to tok-simd"
+        result "tests pass on aarch64 (exhaustive byte/position check against scalar); clippy -D warnings clean on aarch64 and x86_64 targets; x86_64 tests compile but do not run here."
+    }
+    attempt id="simd-scan-and-visible-wired" status="reverted" commit="049f922 wiring, removed in the revert commit that follows" {
+        change "wire tok-simd into bpe scan.rs (ascii_letters_end, run_other) and core hidden.rs (skip_visible_ascii)"
+        result "interleaved A/B, 3 pairs: 262/270/263 MB/s baseline against 201/247/229 MB/s with SIMD: 10-25% slower; reverted"
+    }
+    attempt id="simd-visible-only" status="reverted" commit="revert commit that follows" {
+        change "wire only tok-simd visible_end into core hidden.rs skip_visible_ascii; scan.rs restored to baseline"
+        result "interleaved A/B, 7 pairs (ratio with SIMD over baseline): 1.45, 0.93, 1.28, 1.30, 0.98, 0.72, 0.92; median 0.98, a tie within drift. Not a win, so reverted."
+    }
+    attempt id="simd-letters-suspect" status="not-tested" commit="none" {
+        change "a likely cause of the loss: cl100k words average about 5 bytes, so the 16-byte block setup in letters_end costs more than the SWAR loop it replaces"
+        result "untested. Only worth retrying with a short-run prefix (scalar for the first few bytes) and an A/B against baseline."
     }
 }

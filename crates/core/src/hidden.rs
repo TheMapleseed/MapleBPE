@@ -240,11 +240,25 @@ fn is_notable(table: &[u64], ch: char) -> bool {
     }
 }
 
-/// End of the visible ASCII run starting at `index` (SIMD on NEON and SSE2, see
-/// `tok-simd`).
+/// End of the visible ASCII run starting at `index`, 16 bytes at a time via a
+/// branchless inner loop that LLVM auto-vectorizes.
 #[inline]
-fn skip_visible_ascii(bytes: &[u8], index: usize) -> usize {
-    tok_simd::visible_end(bytes, index)
+fn skip_visible_ascii(bytes: &[u8], mut index: usize) -> usize {
+    let (chunks, _) = bytes[index..].as_chunks::<16>();
+    for chunk in chunks {
+        let mut ok = true;
+        for &b in chunk {
+            ok &= (0x20..0x7F).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t';
+        }
+        if !ok {
+            break;
+        }
+        index += 16;
+    }
+    while index < bytes.len() && ASCII_VISIBLE[usize::from(bytes[index])] {
+        index += 1;
+    }
+    index
 }
 
 /// First hidden character or over-long combining-mark run in `text`, if any.

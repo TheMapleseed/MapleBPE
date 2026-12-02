@@ -1,0 +1,34 @@
+// Single-thread encode speed. Each kept change is its own commit. A failed
+// attempt is reverted by a commit whose message names it here, so the last
+// commit that passes every check is always a working BPE.
+
+todo "single-thread encode speed" {
+    goal "close the gap to Hugging Face tokenizers, single thread (about 2.9x slower today)"
+    baseline commit="61538ed" paired-ratio-vs-huggingface="2.91" bench="cl100k, 2.4 MB corpus, 15 iterations"
+    rule "every kept change passes fmt, clippy -D warnings, cargo test, and bench parity"
+    rule "a change that does not beat the baseline in interleaved A/B runs is reverted"
+    rule "the machine's throughput drifts by about 25% within minutes: compare only interleaved runs"
+
+    profile tool="xctrace Time Profiler on a driver built outside the repo" share-of-encode-into="98.8%" {
+        cl100k-split-loop-self "27%"
+        cl100k-piece-end "27% inclusive"
+        merge-encode-short "11%"
+        scan-run-other "9%"
+        hidden-scan "9%"
+        merge-hash-bytes "9%"
+        scan-run-letters "6%"
+    }
+
+    attempt id="doc-cache-4096" status="reverted" commit="none" {
+        change "DOC_CACHE_LEN 1024 -> 4096"
+        result "2.91x -> 2.85x, within noise; zeroes a 96 KB array on every call for texts of 512 bytes or more"
+    }
+    attempt id="inline-exact-keys" status="reverted" commit="none" {
+        change "store the first 8 bytes of each exact-table entry in its slot"
+        result "3.2x to 3.3x in two runs; the slot grew from 16 to 24 bytes, so the table costs more to read"
+    }
+    attempt id="folded-multiply-hash" status="reverted" commit="none" {
+        change "replace the SplitMix finalizer in hash_bytes with one folded 128-bit multiply"
+        result "neutral in an interleaved A/B (163-170 vs 157-170 MB/s)"
+    }
+}

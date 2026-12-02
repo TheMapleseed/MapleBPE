@@ -7,3 +7,4 @@ description = "Byte-level byte pair encoding, written from scratch"
 publish = false
 
 [dependencies]
+fancy-regex = "0.20.2"

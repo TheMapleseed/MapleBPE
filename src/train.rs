@@ -1,28 +1,41 @@
-//! Vocabulary training.
+//! Vocabulary training, with an optional SuperBPE superword stage.
+//!
+//! Training runs in up to two stages (SuperBPE, Liu et al. 2025):
+//!
+//! 1. **Subword stage.** The corpus is split with [`Pretokenizer::Subword`],
+//!    so no merge crosses a word, number, punctuation, or whitespace boundary.
+//! 2. **Superword stage.** The corpus is re-split with
+//!    [`Pretokenizer::Superword`] and training resumes from the stage-1
+//!    vocabulary. Merges may now join words across spaces, up to
+//!    [`MAX_SUPERWORD_WORDS`] words per token.
+//!
+//! Training is deterministic: equal pair counts resolve to the smaller left
+//! token id, then the smaller right token id.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use crate::error::Error;
 use crate::limits::{
-    BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE,
+    BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_SUPERWORD_WORDS, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE,
+    MAX_VOCAB_STORAGE,
 };
-use crate::model::Bpe;
-use crate::pretokenize::pretokenize;
+use crate::model::{Bpe, encode_bytes};
+use crate::pretokenize::Pretokenizer;
 
 /// Why training stopped adding merges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     /// The vocabulary reached the requested size.
     VocabSizeReached,
-    /// Every adjacent pair in the corpus has already been merged.
+    /// No pair in the corpus can be merged under the active pretokenizer.
     NoPairsRemaining,
-    /// The next merge would build a token longer than [`MAX_TOKEN_BYTES`](crate::MAX_TOKEN_BYTES).
+    /// The next merge would build a token longer than [`MAX_TOKEN_BYTES`].
     MergeExceedsTokenLimit {
         /// Length the rejected token would have had.
         bytes: usize,
     },
-    /// The next merge would push stored token bytes past [`MAX_VOCAB_STORAGE`](crate::MAX_VOCAB_STORAGE).
+    /// The next merge would push stored token bytes past [`MAX_VOCAB_STORAGE`].
     VocabStorageLimit,
 }
 
@@ -30,7 +43,7 @@ impl std::fmt::Display for StopReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             StopReason::VocabSizeReached => write!(f, "requested vocabulary size reached"),
-            StopReason::NoPairsRemaining => write!(f, "no pairs left to merge"),
+            StopReason::NoPairsRemaining => write!(f, "no mergeable pairs left"),
             StopReason::MergeExceedsTokenLimit { bytes } => write!(
                 f,
                 "next merge would be {bytes} bytes, over the {MAX_TOKEN_BYTES}-byte token limit"
@@ -39,6 +52,41 @@ impl std::fmt::Display for StopReason {
                 f,
                 "vocabulary storage limit of {MAX_VOCAB_STORAGE} bytes reached"
             ),
+        }
+    }
+}
+
+/// When the SuperBPE superword stage begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    /// Plain BPE. Subword pretokens for the whole run.
+    Never,
+    /// Start the superword stage once the vocabulary holds this many tokens.
+    At(usize),
+    /// Start at 90% of the vocabulary. The SuperBPE paper's strongest
+    /// downstream run used a transition at 180k of a 200k vocabulary.
+    Modern,
+}
+
+/// Training settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config<'a> {
+    /// Total tokens, including the 256 byte tokens, specials, and merges.
+    pub vocab_size: usize,
+    /// Tokens that are never split or merged, in id order from 256.
+    pub special_tokens: &'a [&'a str],
+    /// When the superword stage begins.
+    pub transition: Transition,
+}
+
+impl<'a> Config<'a> {
+    /// The recommended configuration: SuperBPE with the [`Transition::Modern`] transition.
+    #[must_use]
+    pub const fn new(vocab_size: usize, special_tokens: &'a [&'a str]) -> Self {
+        Self {
+            vocab_size,
+            special_tokens,
+            transition: Transition::Modern,
         }
     }
 }
@@ -60,8 +108,7 @@ struct Word {
 /// Heap order is frequency, then the smaller left id, then the smaller right id.
 ///
 /// `BinaryHeap` pops the greatest value, so the id comparisons are reversed:
-/// a smaller id outranks a larger id when frequencies match. That tie break
-/// does not depend on hash-map iteration order.
+/// a smaller id outranks a larger id when frequencies match.
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Cand {
     count: u64,
@@ -132,27 +179,30 @@ impl Pairs {
         }
     }
 
-    fn best_pair(&mut self) -> Option<(u32, u32)> {
+    /// Pop the best pair that is current and allowed.
+    ///
+    /// Every pair in `stats` always has a heap entry with its current count.
+    /// Stale entries are discarded. A pair rejected by `blocked` is discarded
+    /// too: pair bytes never change, so it stays blocked.
+    fn best_pair(&mut self, blocked: impl Fn((u32, u32)) -> bool) -> Option<(u32, u32)> {
         if self.stats.is_empty() {
             self.heap.clear();
             return None;
         }
-        if self.heap.is_empty() || self.heap.len() > self.stats.len().saturating_mul(4).max(64) {
+        if self.heap.len() > self.stats.len().saturating_mul(4).max(64) {
             self.refill();
         }
-        loop {
-            let Some(cand) = self.heap.pop() else {
-                self.refill();
-                let cand = self.heap.pop()?;
-                if self.stats.get(&(cand.left, cand.right)) == Some(&cand.count) {
-                    return Some((cand.left, cand.right));
-                }
+        while let Some(cand) = self.heap.pop() {
+            let pair = (cand.left, cand.right);
+            if self.stats.get(&pair) != Some(&cand.count) {
                 continue;
-            };
-            if self.stats.get(&(cand.left, cand.right)) == Some(&cand.count) {
-                return Some((cand.left, cand.right));
             }
+            if blocked(pair) {
+                continue;
+            }
+            return Some(pair);
         }
+        None
     }
 
     fn affected(&self, pair: (u32, u32)) -> Vec<usize> {
@@ -225,43 +275,66 @@ impl Pairs {
 }
 
 impl Bpe {
-    /// Train on `text`.
+    /// Train with the recommended configuration (SuperBPE, modern transition).
     ///
     /// `vocab_size` includes the 256 byte tokens and every special token.
-    /// Special tokens are never produced by a merge. Training is deterministic:
-    /// equal pair frequencies resolve to the smaller left token id, then the
-    /// smaller right token id.
-    ///
     /// The returned model may be smaller than `vocab_size` when the corpus
-    /// runs out of pairs, or when the next merge would break a size limit.
-    /// Use [`train_detailed`](Self::train_detailed) to read that reason.
+    /// runs out of mergeable pairs, or when the next merge would break a
+    /// size limit. Use [`train_detailed`](Self::train_detailed) to read why.
     pub fn train(text: &str, vocab_size: usize, special_tokens: &[&str]) -> Result<Self, Error> {
-        Ok(Self::train_detailed(text, vocab_size, special_tokens)?.model)
+        Ok(Self::train_with(text, &Config::new(vocab_size, special_tokens))?.model)
     }
 
-    /// Train and report why merging stopped.
+    /// Train with the recommended configuration and report why merging stopped.
     pub fn train_detailed(
         text: &str,
         vocab_size: usize,
         special_tokens: &[&str],
     ) -> Result<Training, Error> {
-        let specials = validate(vocab_size, special_tokens)?;
-        let (mut words, mut pairs) = collect_words(text)?;
+        Self::train_with(text, &Config::new(vocab_size, special_tokens))
+    }
+
+    /// Train with explicit settings.
+    pub fn train_with(text: &str, config: &Config<'_>) -> Result<Training, Error> {
+        let specials = validate(config.vocab_size, config.special_tokens)?;
+        let base = BYTE_VOCAB + specials.len();
+        let transition = resolve_transition(config, base)?;
+        let vocab_size = config.vocab_size;
 
         let mut vocab = byte_vocab();
         for special in &specials {
             vocab.push(special.as_bytes().to_vec());
         }
         let mut storage = stored_bytes(&vocab)?;
-        let mut merge_order = Vec::new();
+        let mut merge_order: Vec<(u32, u32)> = Vec::new();
+        let mut pretokenizer = Pretokenizer::Subword;
+        let (mut words, mut pairs) = build_state(text, pretokenizer, &HashMap::new())?;
 
         let stop = loop {
             if vocab.len() >= vocab_size {
                 break StopReason::VocabSizeReached;
             }
-            let Some((left, right)) = pairs.best_pair() else {
+            if pretokenizer == Pretokenizer::Subword
+                && transition.is_some_and(|at| vocab.len() >= at)
+            {
+                (words, pairs) = enter_superword(text, base, &merge_order)?;
+                pretokenizer = Pretokenizer::Superword;
+            }
+
+            let picked = pairs.best_pair(|pair| {
+                pretokenizer == Pretokenizer::Superword && superword_too_long(&vocab, pair)
+            });
+            let Some((left, right)) = picked else {
+                // Subword pairs ran out before the transition. Move on to the
+                // superword stage rather than stopping early.
+                if pretokenizer == Pretokenizer::Subword && transition.is_some() {
+                    (words, pairs) = enter_superword(text, base, &merge_order)?;
+                    pretokenizer = Pretokenizer::Superword;
+                    continue;
+                }
                 break StopReason::NoPairsRemaining;
             };
+
             let left_bytes = vocab
                 .get(left as usize)
                 .ok_or(Error::Internal("merge referenced a missing left token"))?;
@@ -309,9 +382,61 @@ impl Bpe {
             merge_order.push((left, right));
         };
 
-        let model = Bpe::from_parts(vocab, merge_order, specials)?;
+        let model = Bpe::from_parts(vocab, merge_order, specials, pretokenizer)?;
         Ok(Training { model, stop })
     }
+}
+
+fn resolve_transition(config: &Config<'_>, base: usize) -> Result<Option<usize>, Error> {
+    match config.transition {
+        Transition::Never => Ok(None),
+        Transition::At(at) => {
+            if at < base || at > config.vocab_size {
+                return Err(Error::SuperwordTransition {
+                    minimum: base,
+                    maximum: config.vocab_size,
+                    requested: at,
+                });
+            }
+            Ok(Some(at))
+        }
+        Transition::Modern => {
+            // Too small a vocabulary has no room for a superword stage.
+            let at = config.vocab_size / 10 * 9;
+            Ok((at >= base).then_some(at))
+        }
+    }
+}
+
+/// Build the superword-stage state: re-split the corpus with the superword
+/// pretokenizer and re-encode each piece with the merges learned so far.
+fn enter_superword(
+    text: &str,
+    base: usize,
+    merge_order: &[(u32, u32)],
+) -> Result<(Vec<Word>, Pairs), Error> {
+    let mut ranks = HashMap::with_capacity(merge_order.len());
+    for (index, pair) in merge_order.iter().enumerate() {
+        let id = u32::try_from(base + index)
+            .map_err(|_| Error::Internal("merge id did not fit in u32"))?;
+        ranks.insert(*pair, id);
+    }
+    build_state(text, Pretokenizer::Superword, &ranks)
+}
+
+/// A pair is blocked when its merged token would span more than
+/// [`MAX_SUPERWORD_WORDS`] words.
+fn superword_too_long(vocab: &[Vec<u8>], (left, right): (u32, u32)) -> bool {
+    let (Some(left), Some(right)) = (vocab.get(left as usize), vocab.get(right as usize)) else {
+        return true;
+    };
+    let spaces = left
+        .iter()
+        .chain(right.iter())
+        .filter(|byte| byte.is_ascii_whitespace())
+        .count();
+    // N words are separated by N - 1 spaces.
+    spaces + 1 > MAX_SUPERWORD_WORDS
 }
 
 fn validate(vocab_size: usize, special_tokens: &[&str]) -> Result<Vec<String>, Error> {
@@ -367,17 +492,23 @@ fn stored_bytes(vocab: &[Vec<u8>]) -> Result<usize, Error> {
     Ok(total)
 }
 
-fn collect_words(text: &str) -> Result<(Vec<Word>, Pairs), Error> {
-    let mut frequencies: HashMap<Vec<u32>, u64> = HashMap::new();
-    for piece in pretokenize(text) {
-        let ids: Vec<u32> = piece.bytes().map(u32::from).collect();
-        let count = frequencies.entry(ids).or_insert(0);
+/// Split `text` with `pretokenizer`, count each distinct piece, and encode
+/// each piece with `ranks`. `BTreeMap` keeps word order deterministic.
+fn build_state(
+    text: &str,
+    pretokenizer: Pretokenizer,
+    ranks: &HashMap<(u32, u32), u32>,
+) -> Result<(Vec<Word>, Pairs), Error> {
+    let mut frequencies: BTreeMap<&str, u64> = BTreeMap::new();
+    for piece in pretokenizer.split(text)? {
+        let count = frequencies.entry(piece).or_insert(0);
         *count = (*count).checked_add(1).ok_or(Error::CountOverflow)?;
     }
 
     let mut words = Vec::with_capacity(frequencies.len());
     let mut pairs = Pairs::new();
-    for (ids, freq) in frequencies {
+    for (piece, freq) in frequencies {
+        let ids = encode_bytes(piece.as_bytes(), ranks);
         let word_idx = words.len();
         pairs.observe(word_idx, &ids, freq)?;
         words.push(Word { ids, freq });
@@ -412,50 +543,61 @@ fn apply_merge(ids: &[u32], left: u32, right: u32, new_id: u32) -> Vec<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::StopReason;
+    use super::{StopReason, Transition};
     use crate::Bpe;
     use crate::limits::{MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
+    use crate::pretokenize::Pretokenizer;
+
+    fn plain(text: &str, vocab_size: usize, specials: &[&str]) -> Bpe {
+        let config = super::Config {
+            vocab_size,
+            special_tokens: specials,
+            transition: Transition::Never,
+        };
+        Bpe::train_with(text, &config).unwrap().model
+    }
 
     #[test]
     fn first_merge_is_the_most_frequent_pair() {
-        let model = Bpe::train("ab ab ab", 300, &[]).unwrap();
+        let model = plain("ab ab ab", 300, &[]);
         assert_eq!(model.merges()[0], (u32::from(b'a'), u32::from(b'b')));
         assert_eq!(model.token(256), Some(&b"ab"[..]));
-        assert_eq!(model.encode("ab"), vec![256]);
-        assert_eq!(model.encode(" ab"), vec![257]);
-        assert_eq!(model.encode("ab ab"), vec![256, 257]);
+        assert_eq!(model.encode("ab").unwrap(), vec![256]);
+        assert_eq!(model.encode(" ab").unwrap(), vec![257]);
+        assert_eq!(model.encode("ab ab").unwrap(), vec![256, 257]);
         assert_eq!(model.decode_to_string(&[256, 257]).unwrap(), "ab ab");
     }
 
     #[test]
     fn equal_frequencies_break_ties_by_token_id() {
-        let model = Bpe::train("ab\nac", 300, &[]).unwrap();
+        let model = plain("ab\nac", 300, &[]);
         assert_eq!(model.merges()[0], (u32::from(b'a'), u32::from(b'b')));
         assert_eq!(model.merges()[1], (u32::from(b'a'), u32::from(b'c')));
     }
 
     #[test]
     fn overlapping_run_merges_left_to_right() {
-        let model = Bpe::train("aaaa", 258, &[]).unwrap();
+        let model = plain("aaaa", 258, &[]);
         assert_eq!(model.token(256), Some(&b"aa"[..]));
         assert_eq!(model.token(257), Some(&b"aaaa"[..]));
-        assert_eq!(model.encode("aaaa"), vec![257]);
-        assert_eq!(model.encode("aaa"), vec![256, u32::from(b'a')]);
+        assert_eq!(model.encode("aaaa").unwrap(), vec![257]);
+        assert_eq!(model.encode("aaa").unwrap(), vec![256, u32::from(b'a')]);
     }
 
     #[test]
     fn specials_take_ids_before_merges() {
-        let model = Bpe::train("aaaa", 259, &["<s>"]).unwrap();
+        let model = plain("aaaa", 259, &["<s>"]);
         assert_eq!(model.special_tokens(), &["<s>".to_owned()]);
-        assert_eq!(model.encode("<s>"), vec![256]);
-        assert_eq!(model.encode("aaaa"), vec![258]);
+        assert_eq!(model.encode("<s>").unwrap(), vec![256]);
+        assert_eq!(model.encode("aaaa").unwrap(), vec![258]);
         assert_eq!(model.decode_to_string(&[258, 256]).unwrap(), "aaaa<s>");
     }
 
     #[test]
     fn training_is_deterministic() {
-        let left = Bpe::train("low low low lower newest widest", 400, &["<e>"]).unwrap();
-        let right = Bpe::train("low low low lower newest widest", 400, &["<e>"]).unwrap();
+        let text = "low low low lower newest widest";
+        let left = Bpe::train(text, 400, &["<e>"]).unwrap();
+        let right = Bpe::train(text, 400, &["<e>"]).unwrap();
         assert_eq!(left, right);
     }
 
@@ -465,7 +607,7 @@ mod tests {
         assert_eq!(trained.stop, StopReason::NoPairsRemaining);
         assert_eq!(trained.model.vocab_size(), 256);
         assert!(trained.model.merges().is_empty());
-        assert_eq!(trained.model.encode("Z"), vec![u32::from(b'Z')]);
+        assert_eq!(trained.model.encode("Z").unwrap(), vec![u32::from(b'Z')]);
     }
 
     #[test]
@@ -473,6 +615,13 @@ mod tests {
         let trained = Bpe::train_detailed("ab ab ab", 257, &[]).unwrap();
         assert_eq!(trained.stop, StopReason::VocabSizeReached);
         assert_eq!(trained.model.vocab_size(), 257);
+    }
+
+    #[test]
+    fn modern_default_uses_the_superword_pretokenizer() {
+        let text = "the cat sat on the mat and the dog sat too ".repeat(20);
+        let model = Bpe::train(&text, 500, &[]).unwrap();
+        assert_eq!(model.pretokenizer(), Pretokenizer::Superword);
     }
 
     #[test]
@@ -485,13 +634,8 @@ mod tests {
                 bytes: MAX_TOKEN_BYTES * 2
             }
         );
-        assert_eq!(
-            trained
-                .model
-                .decode_to_string(&trained.model.encode(&text))
-                .unwrap(),
-            text
-        );
+        let ids = trained.model.encode(&text).unwrap();
+        assert_eq!(trained.model.decode_to_string(&ids).unwrap(), text);
     }
 
     #[test]

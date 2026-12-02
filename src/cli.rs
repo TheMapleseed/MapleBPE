@@ -1,16 +1,18 @@
 //! Command line for training, encoding, decoding, and inspecting a model.
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use bpe::{Bpe, Error, Training};
+use bpe::{Bpe, Config, Error, Training, Transition};
 
 const USAGE: &str = "\
-bpe — byte-level byte pair encoding
+bpe — byte-level byte pair encoding (SuperBPE)
 
 Usage:
-  bpe train --vocab-size <N> --output <model.kdl> [--special <token>]... [file...]
+  bpe train --vocab-size <N> --output <model.kdl>
+            [--special <token>]... [--subword-only | --superword-after <N>]
+            [file...]
   bpe encode --model <model.kdl> [--text <string> | --file <path>]
   bpe decode --model <model.kdl> [--ids <ints> | --file <path>]
   bpe vocab --model <model.kdl> [--all]
@@ -18,6 +20,12 @@ Usage:
 
 Train reads the given UTF-8 files, or stdin when no files are given.
 Multiple files are concatenated with a newline between them.
+
+By default training is SuperBPE: subwords are learned first, then the last
+10% of the vocabulary is learned as superwords (up to 4 words each).
+  --subword-only         plain BPE, no superwords
+  --superword-after <N>  start the superword stage once N tokens exist
+
 Encode and decode read stdin when no text, file, or ids are given.
 Encode prints space-separated token ids. Decode prints raw bytes.
 The vocabulary size counts the 256 byte tokens, the special tokens, and the merges.
@@ -35,7 +43,8 @@ pub fn run() -> Result<(), Fail> {
             output,
             specials,
             files,
-        } => train(vocab_size, &output, &specials, &files),
+            transition,
+        } => train(vocab_size, &output, &specials, &files, transition),
         Command::Encode { model, input } => encode(&model, input),
         Command::Decode { model, input } => decode(&model, input),
         Command::Vocab { model, all } => vocab(&model, all),
@@ -44,9 +53,10 @@ pub fn run() -> Result<(), Fail> {
 
 fn train(
     vocab_size: usize,
-    output: &std::path::Path,
+    output: &Path,
     specials: &[String],
     files: &[PathBuf],
+    transition: Transition,
 ) -> Result<(), Fail> {
     let text = if files.is_empty() {
         read_stdin_text()?
@@ -61,25 +71,31 @@ fn train(
         combined
     };
     let special_refs: Vec<&str> = specials.iter().map(String::as_str).collect();
-    let trained = Bpe::train_detailed(&text, vocab_size, &special_refs)?;
+    let config = Config {
+        vocab_size,
+        special_tokens: &special_refs,
+        transition,
+    };
+    let trained = Bpe::train_with(&text, &config)?;
     trained.model.save(output)?;
     report(&trained, output);
     Ok(())
 }
 
-fn report(trained: &Training, output: &std::path::Path) {
+fn report(trained: &Training, output: &Path) {
     let model = &trained.model;
     eprintln!(
-        "vocab size {}\nmerges {}\nspecials {}\nstopped: {}\nwrote {}",
+        "vocab size {}\nmerges {}\nspecials {}\npretokenizer {}\nstopped: {}\nwrote {}",
         model.vocab_size(),
         model.merges().len(),
         model.special_tokens().len(),
+        model.pretokenizer().name(),
         trained.stop,
         output.display()
     );
 }
 
-fn encode(path: &std::path::Path, input: Input) -> Result<(), Fail> {
+fn encode(path: &Path, input: Input) -> Result<(), Fail> {
     let model = Bpe::load(path)?;
     let text = match input {
         Input::Stdin => read_stdin_text()?,
@@ -91,10 +107,10 @@ fn encode(path: &std::path::Path, input: Input) -> Result<(), Fail> {
             ));
         }
     };
-    write_ids(&model.encode(&text))
+    write_ids(&model.encode(&text)?)
 }
 
-fn decode(path: &std::path::Path, input: Input) -> Result<(), Fail> {
+fn decode(path: &Path, input: Input) -> Result<(), Fail> {
     let model = Bpe::load(path)?;
     let raw = match input {
         Input::Stdin => read_stdin_text()?,
@@ -114,15 +130,16 @@ fn decode(path: &std::path::Path, input: Input) -> Result<(), Fail> {
     Ok(())
 }
 
-fn vocab(path: &std::path::Path, all: bool) -> Result<(), Fail> {
+fn vocab(path: &Path, all: bool) -> Result<(), Fail> {
     let model = Bpe::load(path)?;
     let mut out = std::io::stdout().lock();
     writeln!(
         out,
-        "vocab size {}\nmerges {}\nspecials {}",
+        "vocab size {}\nmerges {}\nspecials {}\npretokenizer {}",
         model.vocab_size(),
         model.merges().len(),
-        model.special_tokens().len()
+        model.special_tokens().len(),
+        model.pretokenizer().name()
     )?;
     if all {
         writeln!(out, "\n# byte tokens")?;
@@ -214,7 +231,7 @@ fn parse_ids(text: &str) -> Result<Vec<u32>, Fail> {
     Ok(ids)
 }
 
-fn read_text(path: &std::path::Path) -> Result<String, Fail> {
+fn read_text(path: &Path) -> Result<String, Fail> {
     let bytes = std::fs::read(path).map_err(|source| Error::Io {
         path: path.to_path_buf(),
         source,
@@ -267,6 +284,8 @@ fn parse_train(args: &[String]) -> Result<Command, Fail> {
     let mut output = None;
     let mut specials = Vec::new();
     let mut files = Vec::new();
+    let mut subword_only = false;
+    let mut superword_after = None;
     let mut index = 0;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -293,6 +312,17 @@ fn parse_train(args: &[String]) -> Result<Command, Fail> {
                 return Err(Fail::Usage("--special needs a token".to_owned()));
             }
             specials.push(value);
+        } else if let Some(value) = flag_value(args, &mut index, "--superword-after")? {
+            set_once(
+                &mut superword_after,
+                parse_usize(&value, "superword-after")?,
+                "superword-after",
+            )?;
+        } else if arg == "--subword-only" {
+            if subword_only {
+                return Err(Fail::Usage("--subword-only was given twice".to_owned()));
+            }
+            subword_only = true;
         } else if arg.starts_with('-') {
             return Err(Fail::Usage(format!("unknown flag `{arg}`")));
         } else {
@@ -303,11 +333,22 @@ fn parse_train(args: &[String]) -> Result<Command, Fail> {
     let vocab_size =
         vocab_size.ok_or_else(|| Fail::Usage("--vocab-size is required".to_owned()))?;
     let output = output.ok_or_else(|| Fail::Usage("--output is required".to_owned()))?;
+    let transition = match (subword_only, superword_after) {
+        (true, Some(_)) => {
+            return Err(Fail::Usage(
+                "--subword-only and --superword-after cannot be combined".to_owned(),
+            ));
+        }
+        (true, None) => Transition::Never,
+        (false, Some(at)) => Transition::At(at),
+        (false, None) => Transition::Modern,
+    };
     Ok(Command::Train {
         vocab_size,
         output,
         specials,
         files,
+        transition,
     })
 }
 
@@ -458,6 +499,7 @@ enum Command {
         output: PathBuf,
         specials: Vec<String>,
         files: Vec<PathBuf>,
+        transition: Transition,
     },
     Encode {
         model: PathBuf,
@@ -523,6 +565,7 @@ pub fn exit_code(result: Result<(), Fail>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{Command, Input, parse};
+    use bpe::Transition;
 
     fn args(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| (*part).to_owned()).collect()
@@ -549,15 +592,49 @@ mod tests {
                 output,
                 specials,
                 files,
+                transition,
             } => {
                 assert_eq!(vocab_size, 512);
                 assert_eq!(output.as_os_str(), "model.kdl");
                 assert_eq!(specials, vec!["<e>".to_owned(), "<pad>".to_owned()]);
                 assert_eq!(files.len(), 2);
                 assert_eq!(files[1].as_os_str(), "--odd-name.txt");
+                assert_eq!(transition, Transition::Modern);
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn transition_flags_select_the_schedule() {
+        let base = ["train", "--vocab-size", "512", "--output", "m.kdl"];
+        let mut subword = base.to_vec();
+        subword.push("--subword-only");
+        let mut at = base.to_vec();
+        at.extend(["--superword-after", "400"]);
+        let mut both = base.to_vec();
+        both.extend(["--subword-only", "--superword-after", "400"]);
+
+        assert!(matches!(
+            parse(&args(&subword)).unwrap(),
+            Command::Train {
+                transition: Transition::Never,
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(&args(&at)).unwrap(),
+            Command::Train {
+                transition: Transition::At(400),
+                ..
+            }
+        ));
+        assert!(
+            parse(&args(&both))
+                .unwrap_err()
+                .to_string()
+                .contains("cannot be combined")
+        );
     }
 
     #[test]

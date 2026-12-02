@@ -5,7 +5,7 @@ use std::collections::{BinaryHeap, HashMap};
 
 use crate::error::Error;
 use crate::limits::BYTE_VOCAB;
-use crate::pretokenize::pretokenize;
+use crate::pretokenize::Pretokenizer;
 
 /// A byte-level byte-pair encoder.
 ///
@@ -13,18 +13,23 @@ use crate::pretokenize::pretokenize;
 /// next ids in declaration order. Learned merges follow, in the order they
 /// were learned. A merge's token id is its priority: a smaller id was learned
 /// earlier and is applied first.
+///
+/// The model also records the [`Pretokenizer`] it was trained with, so text is
+/// always split the same way at training and inference time.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Bpe {
     pub(crate) vocab: Vec<Vec<u8>>,
     pub(crate) merges: HashMap<(u32, u32), u32>,
     pub(crate) merge_order: Vec<(u32, u32)>,
     pub(crate) specials: Vec<String>,
+    pub(crate) pretokenizer: Pretokenizer,
 }
 
 impl std::fmt::Debug for Bpe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Bpe")
             .field("vocab_size", &self.vocab.len())
+            .field("pretokenizer", &self.pretokenizer)
             .field("merges", &self.merge_order)
             .field("specials", &self.specials)
             .finish()
@@ -36,6 +41,7 @@ impl Bpe {
         vocab: Vec<Vec<u8>>,
         merge_order: Vec<(u32, u32)>,
         specials: Vec<String>,
+        pretokenizer: Pretokenizer,
     ) -> Result<Self, Error> {
         let expected = BYTE_VOCAB
             .checked_add(specials.len())
@@ -65,6 +71,7 @@ impl Bpe {
             merges,
             merge_order,
             specials,
+            pretokenizer,
         })
     }
 
@@ -90,6 +97,12 @@ impl Bpe {
         &self.specials
     }
 
+    /// The pretokenizer this model splits text with.
+    #[must_use]
+    pub fn pretokenizer(&self) -> Pretokenizer {
+        self.pretokenizer
+    }
+
     /// Bytes represented by `id`, if the model defines that id.
     #[must_use]
     pub fn token(&self, id: u32) -> Option<&[u8]> {
@@ -99,13 +112,13 @@ impl Bpe {
     /// Encode `text` to token ids.
     ///
     /// Special tokens are matched longest-first and are never split. The text
-    /// between them is pretokenized and then merged.
-    #[must_use]
-    pub fn encode(&self, text: &str) -> Vec<u32> {
+    /// between them is pretokenized with this model's [`Pretokenizer`] and then
+    /// merged.
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>, Error> {
         let mut ids = Vec::new();
         if self.specials.is_empty() {
-            self.encode_text(text, &mut ids);
-            return ids;
+            self.encode_text(text, &mut ids)?;
+            return Ok(ids);
         }
 
         let mut cursor = 0;
@@ -120,9 +133,9 @@ impl Bpe {
             while cursor < text.len() && self.match_special(text, cursor).is_none() {
                 cursor += 1;
             }
-            self.encode_text(&text[start..cursor], &mut ids);
+            self.encode_text(&text[start..cursor], &mut ids)?;
         }
-        ids
+        Ok(ids)
     }
 
     /// Concatenate the bytes of `ids`.
@@ -148,10 +161,11 @@ impl Bpe {
         })
     }
 
-    fn encode_text(&self, text: &str, out: &mut Vec<u32>) {
-        for piece in pretokenize(text) {
+    fn encode_text(&self, text: &str, out: &mut Vec<u32>) -> Result<(), Error> {
+        for piece in self.pretokenizer.split(text)? {
             out.extend(encode_bytes(piece.as_bytes(), &self.merges));
         }
+        Ok(())
     }
 
     fn match_special(&self, text: &str, pos: usize) -> Option<(usize, u32)> {
@@ -177,7 +191,7 @@ impl Bpe {
 /// merge that is still present. Merging writes the new id into the left node
 /// and unlinks the right node, which is the standard left-to-right rule for
 /// an overlapping pair such as `aaa`.
-fn encode_bytes(bytes: &[u8], merges: &HashMap<(u32, u32), u32>) -> Vec<u32> {
+pub(crate) fn encode_bytes(bytes: &[u8], merges: &HashMap<(u32, u32), u32>) -> Vec<u32> {
     if bytes.is_empty() {
         return Vec::new();
     }

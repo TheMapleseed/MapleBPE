@@ -21,3 +21,9 @@ pub const MAX_MODEL_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Largest total of all token byte-strings stored in one model.
 pub const MAX_VOCAB_STORAGE: usize = 64 * 1024 * 1024;
+
+/// Most whitespace-separated words one superword token may span.
+///
+/// SuperBPE caps this at four. Longer multi-word strings are more likely to
+/// memorize rare text, so they are never learned.
+pub const MAX_SUPERWORD_WORDS: usize = 4;

@@ -1,11 +1,13 @@
 //! KDL model files.
 //!
-//! Version 1 stores special tokens and merges. Byte tokens `0..=255` are
-//! implicit: token id `n` is the single byte `n`. Each merge's bytes are the
-//! concatenation of its two parents, checked when the file is read.
+//! Version 2 stores the pretokenizer, special tokens, and merges. Byte tokens
+//! `0..=255` are implicit: token id `n` is the single byte `n`. Each merge's
+//! bytes are the concatenation of its two parents, checked when the file is
+//! read.
 //!
 //! ```kdl
-//! bpe version=1 {
+//! bpe version=2 {
+//!     pretokenizer "superword"
 //!     specials {
 //!         special "<|endoftext|>" id=256
 //!     }
@@ -14,6 +16,9 @@
 //!     }
 //! }
 //! ```
+//!
+//! The pretokenizer is one of a fixed set of names. A model file cannot
+//! supply its own regular expression.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -24,6 +29,10 @@ use crate::limits::{
     BYTE_VOCAB, MAX_MODEL_FILE_BYTES, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE,
 };
 use crate::model::Bpe;
+use crate::pretokenize::Pretokenizer;
+
+/// Format version written by [`Bpe::to_kdl`].
+const FORMAT_VERSION: u32 = 2;
 
 impl Bpe {
     /// Serialize this model as KDL.
@@ -32,7 +41,10 @@ impl Bpe {
         let mut out =
             String::with_capacity(self.merge_order.len() * 40 + self.specials.len() * 32 + 128);
         out.push_str("// Byte-level byte pair encoding model\n");
-        out.push_str("bpe version=1 {\n");
+        out.push_str(&format!("bpe version={FORMAT_VERSION} {{\n"));
+        out.push_str("    pretokenizer ");
+        push_string(&mut out, self.pretokenizer.name());
+        out.push('\n');
         out.push_str("    specials {\n");
         for (index, special) in self.specials.iter().enumerate() {
             out.push_str("        special ");
@@ -163,14 +175,21 @@ fn compile(root: Node) -> Result<Bpe, Error> {
     }
     only_props(&root, &["version"])?;
     let version = prop_u32(&root, "version")?;
-    if version != 1 {
+    if version == 1 {
+        return Err(Error::Model(
+            "version 1 models do not record a pretokenizer; retrain the model".to_owned(),
+        ));
+    }
+    if version != FORMAT_VERSION {
         return Err(Error::Model(format!("unsupported model version {version}")));
     }
 
+    let mut pretokenizer_node = None;
     let mut specials_node = None;
     let mut merges_node = None;
     for child in root.children {
         match child.name.as_str() {
+            "pretokenizer" => assign_once(&mut pretokenizer_node, child, "pretokenizer")?,
             "specials" => assign_once(&mut specials_node, child, "specials")?,
             "merges" => assign_once(&mut merges_node, child, "merges")?,
             other => {
@@ -178,10 +197,13 @@ fn compile(root: Node) -> Result<Bpe, Error> {
             }
         }
     }
+    let pretokenizer_node = pretokenizer_node
+        .ok_or_else(|| Error::Model("`bpe` is missing `pretokenizer`".to_owned()))?;
     let specials_node =
         specials_node.ok_or_else(|| Error::Model("`bpe` is missing `specials`".to_owned()))?;
     let merges_node =
         merges_node.ok_or_else(|| Error::Model("`bpe` is missing `merges`".to_owned()))?;
+    let pretokenizer = parse_pretokenizer(&pretokenizer_node)?;
     reject_leaf_extras(&specials_node)?;
     reject_leaf_extras(&merges_node)?;
 
@@ -283,7 +305,22 @@ fn compile(root: Node) -> Result<Bpe, Error> {
             vocab.len()
         )));
     }
-    Bpe::from_parts(vocab, merge_order, specials)
+    Bpe::from_parts(vocab, merge_order, specials, pretokenizer)
+}
+
+fn parse_pretokenizer(node: &Node) -> Result<Pretokenizer, Error> {
+    if !node.props.is_empty() || !node.children.is_empty() || node.args.len() != 1 {
+        return Err(Error::Model(
+            "`pretokenizer` takes exactly one string argument".to_owned(),
+        ));
+    }
+    let Value::String(name) = &node.args[0] else {
+        return Err(Error::Model(
+            "`pretokenizer` takes a string argument".to_owned(),
+        ));
+    };
+    Pretokenizer::from_name(name)
+        .ok_or_else(|| Error::Model(format!("unknown pretokenizer {name:?}")))
 }
 
 fn push_token(vocab: &mut Vec<Vec<u8>>, bytes: &[u8], storage: usize) -> Result<usize, Error> {
@@ -633,6 +670,7 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::Bpe;
+    use crate::pretokenize::Pretokenizer;
 
     #[test]
     fn kdl_round_trip_preserves_the_model() {
@@ -641,7 +679,17 @@ mod tests {
         let restored = Bpe::from_kdl(&model.to_kdl()).unwrap();
         assert_eq!(model, restored);
         let text = "ab <e> ab";
-        assert_eq!(restored.encode(text), model.encode(text));
+        assert_eq!(restored.encode(text).unwrap(), model.encode(text).unwrap());
+    }
+
+    #[test]
+    fn round_trip_keeps_the_pretokenizer() {
+        let text = "the cat sat on the mat and the dog sat too ".repeat(20);
+        let model = Bpe::train(&text, 500, &[]).unwrap();
+        assert_eq!(model.pretokenizer(), Pretokenizer::Superword);
+        let restored = Bpe::from_kdl(&model.to_kdl()).unwrap();
+        assert_eq!(restored.pretokenizer(), Pretokenizer::Superword);
+        assert!(model.to_kdl().contains("pretokenizer \"superword\""));
     }
 
     #[test]
@@ -654,7 +702,8 @@ mod tests {
     #[test]
     fn parser_rejects_a_broken_merge_chain() {
         let text = r#"
-            bpe version=1 {
+            bpe version=2 {
+                pretokenizer "subword"
                 specials { }
                 merges {
                     merge left=97 right=97 id=256
@@ -668,8 +717,29 @@ mod tests {
     }
 
     #[test]
+    fn parser_rejects_an_unknown_pretokenizer() {
+        let text = r#"
+            bpe version=2 {
+                pretokenizer "my-own-regex"
+                specials { }
+                merges { }
+            }
+        "#;
+        let message = Bpe::from_kdl(text).unwrap_err().to_string();
+        assert!(message.contains("unknown pretokenizer"), "{message}");
+    }
+
+    #[test]
+    fn parser_rejects_version_one_with_a_retrain_hint() {
+        let text = "bpe version=1 {\n    specials { }\n    merges { }\n}\n";
+        let message = Bpe::from_kdl(text).unwrap_err().to_string();
+        assert!(message.contains("retrain"), "{message}");
+    }
+
+    #[test]
     fn parser_rejects_an_unknown_version() {
-        let text = "bpe version=2 {\n    specials { }\n    merges { }\n}\n";
+        let text =
+            "bpe version=3 {\n    pretokenizer \"subword\"\n    specials { }\n    merges { }\n}\n";
         assert!(
             Bpe::from_kdl(text)
                 .unwrap_err()

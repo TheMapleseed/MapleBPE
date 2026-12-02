@@ -19,6 +19,15 @@ pub enum Error {
         /// The size that was requested.
         requested: usize,
     },
+    /// The superword transition point was outside the usable vocabulary range.
+    SuperwordTransition {
+        /// Smallest legal transition: the byte and special tokens.
+        minimum: usize,
+        /// Largest legal transition: the full vocabulary size.
+        maximum: usize,
+        /// The transition that was requested.
+        requested: usize,
+    },
     /// A special token was `""`.
     EmptySpecialToken,
     /// The same special token was listed twice.
@@ -46,6 +55,9 @@ pub enum Error {
         /// Byte index of the first invalid sequence, matching `std`'s UTF-8 error.
         valid_up_to: usize,
     },
+    /// A pretokenizer regex failed while splitting input, for example by
+    /// exceeding its backtracking limit.
+    Pretokenize(String),
     /// A model file was empty, malformed, or inconsistent.
     Model(String),
     /// A bug in this crate, not a bad input.
@@ -72,6 +84,14 @@ impl std::fmt::Display for Error {
                     "vocabulary size {requested} is above the maximum {maximum}"
                 )
             }
+            Error::SuperwordTransition {
+                minimum,
+                maximum,
+                requested,
+            } => write!(
+                f,
+                "superword transition {requested} must be between {minimum} and {maximum}"
+            ),
             Error::EmptySpecialToken => write!(f, "special tokens must not be empty"),
             Error::DuplicateSpecialToken(token) => {
                 write!(f, "duplicate special token {token:?}")
@@ -90,6 +110,7 @@ impl std::fmt::Display for Error {
             Error::InvalidUtf8 { valid_up_to } => {
                 write!(f, "decoded bytes are not valid UTF-8 at byte {valid_up_to}")
             }
+            Error::Pretokenize(message) => write!(f, "pretokenizer failed: {message}"),
             Error::Model(message) => write!(f, "{message}"),
             Error::Internal(message) => write!(f, "internal error: {message}"),
             Error::Io { path, source } => {

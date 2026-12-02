@@ -23,14 +23,16 @@ mod bytelevel;
 mod file;
 mod kdl;
 mod model_kdl;
+mod tokens;
 
 pub mod async_io;
 pub mod hf;
 pub mod tiktoken;
 
 pub use async_io::{
-    atomic_write_async, encode_batch_async, encode_bpe_async, load_async, read_files_concurrently,
-    read_limited_async, read_model_file_async, save_bpe_async, save_char_async,
+    MAX_CONCURRENT_FILES, atomic_write_async, encode_batch_async, encode_bpe_async, load_async,
+    read_files_concurrently, read_limited_async, read_model_file_async, read_stdin_limited_async,
+    save_bpe_async, save_char_async,
 };
 pub use file::{atomic_write, read_limited, read_model_file};
 pub use model_kdl::{
@@ -64,13 +66,13 @@ pub fn save_char(path: impl AsRef<Path>, model: &CharTokenizer) -> Result<(), Er
 
 #[cfg(test)]
 mod tests {
-    use super::{Loaded, load, save_bpe};
+    use super::{Loaded, load, save_bpe, save_char};
     use std::path::PathBuf;
     use tok_bpe::{Bpe, Tokenizer};
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/format-tests")
+        let dir = std::env::temp_dir()
+            .join(format!("tok-formats-lib-{}", std::process::id()))
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -88,6 +90,15 @@ mod tests {
         };
         assert_eq!(*loaded, model);
         assert_eq!(loaded.encode("red").unwrap(), model.encode("red").unwrap());
+
+        let char_path = dir.join("char.kdl");
+        let char_model =
+            tok_char::CharTokenizer::train("hello world", &tok_char::Config::new(40, &[])).unwrap();
+        save_char(&char_path, &char_model).unwrap();
+        let Loaded::Char(loaded_char) = load(&char_path).unwrap() else {
+            panic!("expected a char model");
+        };
+        assert_eq!(loaded_char, char_model);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

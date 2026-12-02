@@ -5,6 +5,8 @@
 //!
 //! Every implementation must produce identical ids before it is timed.
 
+#![forbid(unsafe_code)]
+
 use std::error::Error;
 use std::fs;
 use std::hint::black_box;
@@ -26,6 +28,9 @@ fn main() -> BoxResult<()> {
         );
     }
     let iterations: usize = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(5);
+    if iterations == 0 {
+        return Err("iterations must be at least 1".into());
+    }
 
     let model = match tok_formats::load(&args[1])? {
         tok_formats::Loaded::Bpe(model) => *model,
@@ -74,10 +79,50 @@ fn main() -> BoxResult<()> {
     .map_err(|e| format!("{e:?}"))?;
     assert_eq!(hf_ids, reference, "Hugging Face tokenizers disagrees");
     println!("all implementations agree on {} tokens", reference.len());
+
+    // Batch correctness: every line must encode identically in every library
+    // and in our own batch path, otherwise the batch timings would compare
+    // different work.
+    let ours_per_line: Vec<Vec<u32>> = lines
+        .iter()
+        .map(|line| model.encode(line))
+        .collect::<Result<_, _>>()?;
+    let ours_batch: Vec<Vec<u32>> = model
+        .encode_batch(&lines, 0)
+        .into_iter()
+        .collect::<Result<_, _>>()?;
+    assert_eq!(ours_batch, ours_per_line, "tok-bpe encode_batch disagrees");
+    let hf_batch = hf
+        .encode(
+            lines.as_slice(),
+            &tokenizers::pipeline::EncodeOptions::default(),
+        )
+        .wait()
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(hf_batch.len(), lines.len(), "Hugging Face batch length");
+    for (index, (enc, ours)) in hf_batch.iter().zip(&ours_per_line).enumerate() {
+        let theirs: Vec<u32> = enc.ids().iter().map(|token| token.id()).collect();
+        assert_eq!(
+            theirs, *ours,
+            "batch line {index} disagrees with Hugging Face"
+        );
+    }
+    for (index, line) in lines.iter().enumerate() {
+        let theirs = tiktoken.encode_ordinary(line);
+        assert_eq!(
+            theirs, ours_per_line[index],
+            "batch line {index} disagrees with tiktoken-rs"
+        );
+    }
+    println!("batch ids agree with Hugging Face and tiktoken-rs on every line");
     println!();
 
+    let mut reuse = Vec::new();
     report("tok-bpe      1 thread ", bytes, iterations, || {
-        black_box(model.encode(&text).map(|ids| ids.len()).unwrap_or(0))
+        model
+            .encode_into(&text, &mut reuse)
+            .map(|()| black_box(reuse.len()))
+            .unwrap_or(0)
     });
     report(
         &format!("tok-bpe      doc   {threads:>2}t"),
@@ -98,12 +143,15 @@ fn main() -> BoxResult<()> {
         iterations,
         || model.encode_batch(&lines, 0).len(),
     );
-    report("  stage: pretokenize  ", bytes, iterations, || {
-        model.pretokenizer().split(&text).map(|p| p.len()).unwrap_or(0)
+    report("  stage: hidden scan  ", bytes, iterations, || {
+        tok_core::hidden::apply(&text, tok_core::HiddenPolicy::Reject)
+            .map(|clean| clean.len())
+            .unwrap_or(0)
     });
-    let pieces = model.pretokenizer().split(&text)?;
-    report("  stage: merges (raw) ", bytes, iterations, || {
-        pieces.iter().map(|p| model.encode_piece(p.as_bytes()).len()).sum()
+    report("  stage: pretokenize  ", bytes, iterations, || {
+        let mut count = 0usize;
+        model.pretokenizer().for_each_piece(&text, |_| count += 1);
+        count
     });
     report("tiktoken-rs  1 thread ", bytes, iterations, || {
         black_box(tiktoken.encode_ordinary(&text).len())
@@ -141,7 +189,113 @@ fn main() -> BoxResult<()> {
     report("naive minbpe 1 thread ", bytes, iterations, || {
         naive.encode(&text).map(|ids| ids.len()).unwrap_or(0)
     });
+
+    // Interleaved batch head-to-head, with each library's own parallelism on.
+    paired(
+        "tok-bpe batch",
+        || model.encode_batch(&lines, 0).len(),
+        "huggingface batch",
+        || {
+            hf.encode(
+                lines.as_slice(),
+                &tokenizers::pipeline::EncodeOptions::default(),
+            )
+            .wait()
+            .map(|enc| enc.len())
+            .unwrap_or(0)
+        },
+        bytes,
+        iterations,
+    );
+    paired(
+        "tok-bpe batch",
+        || model.encode_batch(&lines, 0).len(),
+        "tiktoken-rs batch",
+        || parallel_lines(&lines, threads, |line| tiktoken.encode_ordinary(line).len()),
+        bytes,
+        iterations,
+    );
+
+    // Interleaved, single-thread, buffer-reusing head-to-head.
+    let mut ours_buf = Vec::new();
+    let mut hf_buf = Vec::new();
+    paired(
+        "tok-bpe",
+        || {
+            model
+                .encode_into(&text, &mut ours_buf)
+                .map(|()| ours_buf.len())
+                .unwrap_or(0)
+        },
+        "huggingface",
+        || {
+            hf_buf.clear();
+            hf.encode_into(
+                &text,
+                &tokenizers::pipeline::EncodeOptions::default(),
+                &mut hf_buf,
+            )
+            .map(|()| hf_buf.len())
+            .unwrap_or(0)
+        },
+        bytes,
+        iterations,
+    );
     Ok(())
+}
+
+/// Run two implementations alternately and report the median of the per-pair
+/// time ratio. Interleaving makes both see the same machine conditions, which
+/// matters on laptops whose clock speed drifts during a run.
+fn paired(
+    name_a: &str,
+    mut run_a: impl FnMut() -> usize,
+    name_b: &str,
+    mut run_b: impl FnMut() -> usize,
+    bytes: f64,
+    iterations: usize,
+) {
+    black_box(run_a());
+    black_box(run_b());
+    let mut times_a = Vec::with_capacity(iterations);
+    let mut times_b = Vec::with_capacity(iterations);
+    let mut ratios = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let start = Instant::now();
+        black_box(run_a());
+        let a = start.elapsed();
+        let start = Instant::now();
+        black_box(run_b());
+        let b = start.elapsed();
+        ratios.push(a.as_secs_f64() / b.as_secs_f64());
+        times_a.push(a);
+        times_b.push(b);
+    }
+    for (name, times) in [(name_a, &mut times_a), (name_b, &mut times_b)] {
+        times.sort();
+        let median = times[times.len() / 2];
+        println!(
+            "paired  {name:<14} {:>8.2} MB/s  (median {:>8.1} ms, best {:>8.1} ms)",
+            bytes / 1_000_000.0 / median.as_secs_f64(),
+            median.as_secs_f64() * 1000.0,
+            times[0].as_secs_f64() * 1000.0,
+        );
+    }
+    ratios.sort_by(f64::total_cmp);
+    let median_ratio = ratios[ratios.len() / 2];
+    println!(
+        "paired  {name_a} / {name_b}: median time ratio {median_ratio:.2} ({:.2}x {} )",
+        if median_ratio < 1.0 {
+            1.0 / median_ratio
+        } else {
+            median_ratio
+        },
+        if median_ratio < 1.0 {
+            "faster"
+        } else {
+            "slower"
+        }
+    );
 }
 
 /// Median throughput over `iterations` runs, after one warm-up run.
@@ -156,11 +310,14 @@ fn report(label: &str, bytes: f64, iterations: usize, mut run: impl FnMut() -> u
         .collect();
     times.sort();
     let median = times[times.len() / 2];
+    let best = times[0];
     let mb_per_s = bytes / 1_000_000.0 / median.as_secs_f64();
+    let best_mb_per_s = bytes / 1_000_000.0 / best.as_secs_f64();
     println!(
-        "{label}  {:>8.2} MB/s  (median {:>8.1} ms)",
+        "{label}  {:>8.2} MB/s  (median {:>8.1} ms)   best {:>8.2} MB/s",
         mb_per_s,
-        median.as_secs_f64() * 1000.0
+        median.as_secs_f64() * 1000.0,
+        best_mb_per_s
     );
 }
 
@@ -233,7 +390,10 @@ impl<'a> Naive<'a> {
         let mut out = Vec::new();
         // Use the regex pretokenizer so Naive reflects a typical unoptimized pipeline.
         for piece in self.model.pretokenizer().split_regex(text)? {
-            let mut ids: Vec<u32> = piece.bytes().map(|b| self.byte_ids[usize::from(b)]).collect();
+            let mut ids: Vec<u32> = piece
+                .bytes()
+                .map(|b| self.byte_ids[usize::from(b)])
+                .collect();
             loop {
                 let best = ids
                     .windows(2)

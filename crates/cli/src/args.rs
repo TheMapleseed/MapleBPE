@@ -1,11 +1,11 @@
-//! Command-line parsing. Unknown flags, repeated single-value flags, and
-//! stray positional arguments are usage errors.
+//! Command-line parsing. Unknown flags, repeated flags, values given to
+//! switches, empty paths, and stray positional arguments are usage errors.
 
 use std::fmt;
 use std::path::PathBuf;
 
 use tok_bpe::{Pretokenizer, Transition};
-use tok_core::limits::MAX_THREADS;
+use tok_core::limits::{DEFAULT_MAX_CORPUS_BYTES, DEFAULT_MAX_INPUT_BYTES, MAX_THREADS};
 use tok_core::{Error, HiddenPolicy};
 
 /// Full usage text, printed by `bpe help`.
@@ -16,30 +16,45 @@ Usage:
   bpe train --vocab-size <N> --output <model.kdl> [options] [file...]
       Train byte-level BPE with SuperBPE. Reads the files, or stdin when none
       are given. Options:
-        --special <text>       special token, repeatable (literal text by default)
-        --subword-only         plain BPE, no superwords
-        --superword-after <N>  start the superword stage once N tokens exist
-        --hidden <policy>      reject (default), strip, or allow hidden characters
-        --threads <N>          worker threads; 0 picks automatically
+        --special <text>          special token, repeatable (literal text by default)
+        --subword-only            plain BPE, no superwords
+        --superword-after <N>     start the superword stage once N tokens exist
+        --hidden <policy>         reject (default), strip, or allow hidden characters
+        --fold-spaces             fold space lookalikes (U+00A0, U+3000, ...) to a
+                                  plain space when training and encoding
+        --threads <N>             worker threads; 0 (default) uses every core
+        --max-input-bytes <SIZE>  corpus size limit (default 8G)
 
   bpe char-train --vocab-size <N> --output <model.kdl> [options] [file...]
       Train a character-level model. Options:
-        --special <text>       special token, repeatable
-        --unk <text>           unknown-token text (default <unk>)
-        --no-unk               refuse characters outside the vocabulary
-        --hidden <policy>      reject (default), strip, or allow
-        --threads <N>          worker threads; 0 picks automatically
+        --special <text>          special token, repeatable
+        --unk <text>              unknown-token text (default <unk>)
+        --no-unk                  refuse characters outside the vocabulary
+        --hidden <policy>         reject (default), strip, or allow
+        --fold-spaces             fold space lookalikes to a plain space
+        --threads <N>             worker threads; 0 (default) uses every core
+        --max-input-bytes <SIZE>  corpus size limit (default 8G)
 
   bpe encode --model <model.kdl> [--text <s> | --file <path> | --batch <path>]
       Print token ids. With --batch, each line of the file is encoded
-      separately and printed on its own line, using multiple threads.
-      Reads stdin when no input is given.
+      separately and printed on its own line. Reads stdin when no input is
+      given. Options:
+        --threads <N>             worker threads; 0 (default) uses every core
+        --max-input-bytes <SIZE>  input size limit (default 1G)
+        --trust-model-security    use a model file that relaxes the default
+                                  security (allows or strips hidden characters,
+                                  or parses special tokens); refused otherwise
 
   bpe decode --model <model.kdl> [--ids <list> | --file <path>]
-      Print the raw bytes of the given ids. Reads stdin when no input is given.
+      Print the bytes of the given ids. Reads stdin when no input is given.
+      On a terminal, control, hidden, and invalid UTF-8 bytes are shown
+      escaped; pipes and files get the exact bytes. Options:
+        --raw                     write the exact bytes to a terminal too
+        --max-input-bytes <SIZE>  input size limit (default 1G)
 
   bpe vocab --model <model.kdl> [--all]
-      Describe a model. --all lists every token.
+      Describe a model. BPE models also list their merges. --all lists every
+      token too.
 
   bpe import --format <hf|tiktoken> --input <path> --output <model.kdl>
              [--pretokenizer <name>] [--special <text>=<id>]...
@@ -50,11 +65,15 @@ Usage:
 
   bpe export --format <hf|tiktoken> --model <model.kdl> --output <path>
       Write a BPE model as a Hugging Face tokenizer.json or tiktoken file.
+      Exports are refused unless the target library would encode the same.
 
   bpe help
 
 Pretokenizers: subword, superword, gpt2, cl100k.
 Vocabulary sizes count the byte tokens, special tokens, unknown token, and merges.
+Sizes are bytes, or a whole number followed by K, M, G, or T (powers of 1024).
+--output must name a file in an existing directory, and may not be one of
+the command's inputs.
 ";
 
 /// A parsed command.
@@ -93,8 +112,12 @@ pub struct TrainArgs {
     pub transition: Transition,
     /// Hidden-character policy.
     pub hidden: HiddenPolicy,
-    /// Worker threads.
+    /// Fold space lookalikes to U+0020, recorded in the model.
+    pub fold_spaces: bool,
+    /// Worker threads. `0` uses every core.
     pub threads: usize,
+    /// Corpus size limit in bytes.
+    pub max_input_bytes: u64,
 }
 
 /// The unknown-token choice for `char-train`.
@@ -123,21 +146,23 @@ pub struct CharTrainArgs {
     pub unk: Unk,
     /// Hidden-character policy.
     pub hidden: HiddenPolicy,
-    /// Worker threads.
+    /// Fold space lookalikes to U+0020, recorded in the model.
+    pub fold_spaces: bool,
+    /// Worker threads. `0` uses every core.
     pub threads: usize,
+    /// Corpus size limit in bytes.
+    pub max_input_bytes: u64,
 }
 
-/// Where a command reads its input from.
+/// Where `encode` reads its input from.
 #[derive(Debug)]
-pub enum Input {
+pub enum EncodeInput {
     /// Standard input.
     Stdin,
     /// Literal text.
     Text(String),
-    /// A file.
+    /// A file encoded as one document.
     File(PathBuf),
-    /// Comma- or space-separated token ids.
-    Ids(String),
     /// A file of lines to encode separately.
     Batch(PathBuf),
 }
@@ -148,7 +173,24 @@ pub struct EncodeArgs {
     /// Model file.
     pub model: PathBuf,
     /// Input to encode.
-    pub input: Input,
+    pub input: EncodeInput,
+    /// Worker threads. `0` uses every core.
+    pub threads: usize,
+    /// Input size limit in bytes.
+    pub max_input_bytes: u64,
+    /// Accept a model whose security settings relax the defaults.
+    pub trust_model_security: bool,
+}
+
+/// Where `decode` reads its ids from.
+#[derive(Debug)]
+pub enum DecodeInput {
+    /// Standard input.
+    Stdin,
+    /// Comma- or space-separated ids given on the command line.
+    Ids(String),
+    /// A file of comma- or space-separated ids.
+    File(PathBuf),
 }
 
 /// Arguments of `decode`.
@@ -157,7 +199,11 @@ pub struct DecodeArgs {
     /// Model file.
     pub model: PathBuf,
     /// Ids to decode.
-    pub input: Input,
+    pub input: DecodeInput,
+    /// Write exact bytes even when stdout is a terminal.
+    pub raw: bool,
+    /// Input size limit in bytes.
+    pub max_input_bytes: u64,
 }
 
 /// Arguments of `vocab`.
@@ -169,7 +215,7 @@ pub struct VocabArgs {
     pub all: bool,
 }
 
-/// Foreign formats.
+/// Foreign formats for `export`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     /// Hugging Face `tokenizer.json`.
@@ -178,19 +224,30 @@ pub enum Format {
     Tiktoken,
 }
 
+/// Source format of `import`, with the settings only that format needs.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ImportFormat {
+    /// Hugging Face `tokenizer.json`, which records its own pretokenizer and
+    /// special tokens.
+    Hf,
+    /// tiktoken vocabulary, which records neither.
+    Tiktoken {
+        /// Pretokenizer to pair with the vocabulary.
+        pretokenizer: Pretokenizer,
+        /// Special tokens as `(text, id)`.
+        specials: Vec<(String, u32)>,
+    },
+}
+
 /// Arguments of `import`.
 #[derive(Debug)]
 pub struct ImportArgs {
     /// Source format.
-    pub format: Format,
+    pub format: ImportFormat,
     /// Source file.
     pub input: PathBuf,
     /// Model file to write.
     pub output: PathBuf,
-    /// Pretokenizer, required for tiktoken.
-    pub pretokenizer: Option<Pretokenizer>,
-    /// Special tokens as `(text, id)`.
-    pub specials: Vec<(String, u32)>,
 }
 
 /// Arguments of `export`.
@@ -211,7 +268,7 @@ pub enum Fail {
     Usage(String),
     /// The operation failed. Exit code 1.
     Failed(Error),
-    /// Writing to the terminal failed. Exit code 1.
+    /// Writing to stdout failed. Exit code 1.
     Io(std::io::Error),
 }
 
@@ -224,6 +281,13 @@ impl Fail {
             Fail::Failed(_) | Fail::Io(_) => 1,
         }
     }
+
+    /// Whether stdout was closed by its reader (for example `bpe vocab | head`).
+    /// That ends the command early but is not an error worth reporting.
+    #[must_use]
+    pub fn is_broken_pipe(&self) -> bool {
+        matches!(self, Fail::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe)
+    }
 }
 
 impl fmt::Display for Fail {
@@ -231,7 +295,7 @@ impl fmt::Display for Fail {
         match self {
             Fail::Usage(message) => write!(f, "{message} (see `bpe help`)"),
             Fail::Failed(error) => write!(f, "{error}"),
-            Fail::Io(error) => write!(f, "{error}"),
+            Fail::Io(error) => write!(f, "writing output: {error}"),
         }
     }
 }
@@ -254,7 +318,13 @@ pub fn parse(args: &[String]) -> Result<Command, Fail> {
         return Ok(Command::Help);
     };
     match name.as_str() {
-        "help" | "--help" | "-h" => Ok(Command::Help),
+        "help" | "--help" | "-h" => match rest.first() {
+            None => Ok(Command::Help),
+            Some(extra) => Err(Fail::Usage(format!(
+                "help takes no arguments, got `{}`",
+                printable(extra)
+            ))),
+        },
         "train" => parse_train(rest),
         "char-train" => parse_char_train(rest),
         "encode" => parse_encode(rest),
@@ -262,7 +332,10 @@ pub fn parse(args: &[String]) -> Result<Command, Fail> {
         "vocab" => parse_vocab(rest),
         "import" => parse_import(rest),
         "export" => parse_export(rest),
-        other => Err(Fail::Usage(format!("unknown command `{other}`"))),
+        other => Err(Fail::Usage(format!(
+            "unknown command `{}`",
+            printable(other)
+        ))),
     }
 }
 
@@ -301,9 +374,26 @@ impl Scanned {
 
     fn reject_positionals(&self) -> Result<(), Fail> {
         match self.positionals.first() {
-            Some(arg) => Err(Fail::Usage(format!("unexpected argument `{arg}`"))),
+            Some(arg) => Err(Fail::Usage(format!(
+                "unexpected argument `{}`",
+                printable(arg)
+            ))),
             None => Ok(()),
         }
+    }
+
+    /// Positional arguments as file paths, none of them empty.
+    fn files(&self) -> Result<Vec<PathBuf>, Fail> {
+        self.positionals
+            .iter()
+            .map(|arg| {
+                if arg.is_empty() {
+                    Err(Fail::Usage("an input file path is empty".to_owned()))
+                } else {
+                    Ok(PathBuf::from(arg))
+                }
+            })
+            .collect()
     }
 }
 
@@ -339,13 +429,19 @@ fn scan(args: &[String], valued: &[&str], switches: &[&str]) -> Result<Scanned, 
                     }
                 };
                 out.valued.push((name.to_owned(), value));
-            } else if switches.contains(&name) && inline.is_none() {
+            } else if switches.contains(&name) {
+                if inline.is_some() {
+                    return Err(Fail::Usage(format!("--{name} does not take a value")));
+                }
+                if out.switches.iter().any(|seen| seen == name) {
+                    return Err(Fail::Usage(format!("--{name} was given twice")));
+                }
                 out.switches.push(name.to_owned());
             } else {
-                return Err(Fail::Usage(format!("unknown flag `--{name}`")));
+                return Err(Fail::Usage(format!("unknown flag `--{}`", printable(name))));
             }
         } else if arg.starts_with('-') && arg.len() > 1 {
-            return Err(Fail::Usage(format!("unknown flag `{arg}`")));
+            return Err(Fail::Usage(format!("unknown flag `{}`", printable(arg))));
         } else {
             out.positionals.push(arg.to_owned());
         }
@@ -355,10 +451,17 @@ fn scan(args: &[String], valued: &[&str], switches: &[&str]) -> Result<Scanned, 
 }
 
 fn required_path(scanned: &Scanned, name: &str) -> Result<PathBuf, Fail> {
-    match scanned.one(name)? {
-        Some(value) if !value.is_empty() => Ok(PathBuf::from(value)),
-        Some(_) => Err(Fail::Usage(format!("--{name} needs a path"))),
+    match optional_path(scanned, name)? {
+        Some(path) => Ok(path),
         None => Err(Fail::Usage(format!("--{name} is required"))),
+    }
+}
+
+fn optional_path(scanned: &Scanned, name: &str) -> Result<Option<PathBuf>, Fail> {
+    match scanned.one(name)? {
+        Some("") => Err(Fail::Usage(format!("--{name} needs a path"))),
+        Some(value) => Ok(Some(PathBuf::from(value))),
+        None => Ok(None),
     }
 }
 
@@ -370,6 +473,37 @@ fn parse_count(text: &str, name: &str) -> Result<usize, Fail> {
         .map_err(|_| Fail::Usage(format!("--{name} is too large")))
 }
 
+/// A byte size: digits, optionally followed by `K`, `M`, `G`, or `T`
+/// (powers of 1024). Zero is refused.
+fn parse_size(text: &str, name: &str) -> Result<u64, Fail> {
+    let (digits, shift) = match text.as_bytes().last() {
+        Some(b'K' | b'k') => (&text[..text.len() - 1], 10),
+        Some(b'M' | b'm') => (&text[..text.len() - 1], 20),
+        Some(b'G' | b'g') => (&text[..text.len() - 1], 30),
+        Some(b'T' | b't') => (&text[..text.len() - 1], 40),
+        _ => (text, 0),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Fail::Usage(format!(
+            "--{name} must be a whole number of bytes, optionally followed by K, M, G, or T"
+        )));
+    }
+    let too_large = || Fail::Usage(format!("--{name} is too large"));
+    let value: u64 = digits.parse().map_err(|_| too_large())?;
+    let value = value.checked_mul(1u64 << shift).ok_or_else(too_large)?;
+    if value == 0 {
+        return Err(Fail::Usage(format!("--{name} must be at least 1 byte")));
+    }
+    Ok(value)
+}
+
+fn parse_max_input(scanned: &Scanned, default: u64) -> Result<u64, Fail> {
+    match scanned.one("max-input-bytes")? {
+        Some(text) => parse_size(text, "max-input-bytes"),
+        None => Ok(default),
+    }
+}
+
 fn parse_threads(scanned: &Scanned) -> Result<usize, Fail> {
     let threads = match scanned.one("threads")? {
         Some(text) => parse_count(text, "threads")?,
@@ -377,7 +511,7 @@ fn parse_threads(scanned: &Scanned) -> Result<usize, Fail> {
     };
     if threads > MAX_THREADS {
         return Err(Fail::Usage(format!(
-            "--threads must be at most {MAX_THREADS}"
+            "--threads must be at most {MAX_THREADS} (0 uses every core)"
         )));
     }
     Ok(threads)
@@ -387,7 +521,8 @@ fn parse_hidden(scanned: &Scanned) -> Result<HiddenPolicy, Fail> {
     match scanned.one("hidden")? {
         Some(name) => HiddenPolicy::from_name(name).ok_or_else(|| {
             Fail::Usage(format!(
-                "--hidden must be reject, strip, or allow, not `{name}`"
+                "--hidden must be reject, strip, or allow, not `{}`",
+                printable(name)
             ))
         }),
         None => Ok(HiddenPolicy::Reject),
@@ -398,10 +533,20 @@ fn parse_pretokenizer(name: &str) -> Result<Pretokenizer, Fail> {
     Pretokenizer::from_name(name).ok_or_else(|| {
         let names: Vec<&str> = Pretokenizer::ALL.iter().map(|kind| kind.name()).collect();
         Fail::Usage(format!(
-            "unknown pretokenizer `{name}`; choose one of {}",
+            "unknown pretokenizer `{}`; choose one of {}",
+            printable(name),
             names.join(", ")
         ))
     })
+}
+
+fn parse_vocab_size(scanned: &Scanned) -> Result<usize, Fail> {
+    parse_count(
+        scanned
+            .one("vocab-size")?
+            .ok_or_else(|| Fail::Usage("--vocab-size is required".to_owned()))?,
+        "vocab-size",
+    )
 }
 
 fn parse_train(args: &[String]) -> Result<Command, Fail> {
@@ -414,18 +559,14 @@ fn parse_train(args: &[String]) -> Result<Command, Fail> {
             "superword-after",
             "hidden",
             "threads",
+            "max-input-bytes",
         ],
-        &["subword-only"],
+        &["subword-only", "fold-spaces"],
     )?;
     if scanned.has("help") {
         return Ok(Command::Help);
     }
-    let vocab_size = parse_count(
-        scanned
-            .one("vocab-size")?
-            .ok_or_else(|| Fail::Usage("--vocab-size is required".to_owned()))?,
-        "vocab-size",
-    )?;
+    let vocab_size = parse_vocab_size(&scanned)?;
     let output = required_path(&scanned, "output")?;
     let transition = match (scanned.has("subword-only"), scanned.one("superword-after")?) {
         (true, Some(_)) => {
@@ -441,10 +582,12 @@ fn parse_train(args: &[String]) -> Result<Command, Fail> {
         vocab_size,
         output,
         specials: non_empty_all(&scanned, "special")?,
-        files: scanned.positionals.iter().map(PathBuf::from).collect(),
+        files: scanned.files()?,
         transition,
         hidden: parse_hidden(&scanned)?,
+        fold_spaces: scanned.has("fold-spaces"),
         threads: parse_threads(&scanned)?,
+        max_input_bytes: parse_max_input(&scanned, DEFAULT_MAX_CORPUS_BYTES)?,
     }))
 }
 
@@ -458,18 +601,14 @@ fn parse_char_train(args: &[String]) -> Result<Command, Fail> {
             "unk",
             "hidden",
             "threads",
+            "max-input-bytes",
         ],
-        &["no-unk"],
+        &["no-unk", "fold-spaces"],
     )?;
     if scanned.has("help") {
         return Ok(Command::Help);
     }
-    let vocab_size = parse_count(
-        scanned
-            .one("vocab-size")?
-            .ok_or_else(|| Fail::Usage("--vocab-size is required".to_owned()))?,
-        "vocab-size",
-    )?;
+    let vocab_size = parse_vocab_size(&scanned)?;
     let unk = match (scanned.has("no-unk"), scanned.one("unk")?) {
         (true, Some(_)) => {
             return Err(Fail::Usage(
@@ -485,43 +624,73 @@ fn parse_char_train(args: &[String]) -> Result<Command, Fail> {
         vocab_size,
         output: required_path(&scanned, "output")?,
         specials: non_empty_all(&scanned, "special")?,
-        files: scanned.positionals.iter().map(PathBuf::from).collect(),
+        files: scanned.files()?,
         unk,
         hidden: parse_hidden(&scanned)?,
+        fold_spaces: scanned.has("fold-spaces"),
         threads: parse_threads(&scanned)?,
+        max_input_bytes: parse_max_input(&scanned, DEFAULT_MAX_CORPUS_BYTES)?,
     }))
 }
 
 fn parse_encode(args: &[String]) -> Result<Command, Fail> {
-    let scanned = scan(args, &["model", "text", "file", "batch"], &[])?;
+    let scanned = scan(
+        args,
+        &[
+            "model",
+            "text",
+            "file",
+            "batch",
+            "threads",
+            "max-input-bytes",
+        ],
+        &["trust-model-security"],
+    )?;
     if scanned.has("help") {
         return Ok(Command::Help);
     }
     scanned.reject_positionals()?;
     let model = required_path(&scanned, "model")?;
-    let input = one_input(&scanned, &["text", "file", "batch"])?;
-    let input = match input {
-        Some(("text", value)) => Input::Text(value.to_owned()),
-        Some(("file", value)) => Input::File(PathBuf::from(value)),
-        Some(("batch", value)) => Input::Batch(PathBuf::from(value)),
-        _ => Input::Stdin,
+    one_input(&scanned, &["text", "file", "batch"])?;
+    let input = if let Some(text) = scanned.one("text")? {
+        EncodeInput::Text(text.to_owned())
+    } else if let Some(path) = optional_path(&scanned, "file")? {
+        EncodeInput::File(path)
+    } else if let Some(path) = optional_path(&scanned, "batch")? {
+        EncodeInput::Batch(path)
+    } else {
+        EncodeInput::Stdin
     };
-    Ok(Command::Encode(EncodeArgs { model, input }))
+    Ok(Command::Encode(EncodeArgs {
+        model,
+        input,
+        threads: parse_threads(&scanned)?,
+        max_input_bytes: parse_max_input(&scanned, DEFAULT_MAX_INPUT_BYTES)?,
+        trust_model_security: scanned.has("trust-model-security"),
+    }))
 }
 
 fn parse_decode(args: &[String]) -> Result<Command, Fail> {
-    let scanned = scan(args, &["model", "ids", "file"], &[])?;
+    let scanned = scan(args, &["model", "ids", "file", "max-input-bytes"], &["raw"])?;
     if scanned.has("help") {
         return Ok(Command::Help);
     }
     scanned.reject_positionals()?;
     let model = required_path(&scanned, "model")?;
-    let input = match one_input(&scanned, &["ids", "file"])? {
-        Some(("ids", value)) => Input::Ids(value.to_owned()),
-        Some(("file", value)) => Input::File(PathBuf::from(value)),
-        _ => Input::Stdin,
+    one_input(&scanned, &["ids", "file"])?;
+    let input = if let Some(ids) = scanned.one("ids")? {
+        DecodeInput::Ids(ids.to_owned())
+    } else if let Some(path) = optional_path(&scanned, "file")? {
+        DecodeInput::File(path)
+    } else {
+        DecodeInput::Stdin
     };
-    Ok(Command::Decode(DecodeArgs { model, input }))
+    Ok(Command::Decode(DecodeArgs {
+        model,
+        input,
+        raw: scanned.has("raw"),
+        max_input_bytes: parse_max_input(&scanned, DEFAULT_MAX_INPUT_BYTES)?,
+    }))
 }
 
 fn parse_vocab(args: &[String]) -> Result<Command, Fail> {
@@ -553,9 +722,9 @@ fn parse_import(args: &[String]) -> Result<Command, Fail> {
     };
     let mut specials = Vec::new();
     for raw in scanned.all("special") {
-        let (text, id) = raw
-            .rsplit_once('=')
-            .ok_or_else(|| Fail::Usage(format!("--special `{raw}` must be TEXT=ID")))?;
+        let (text, id) = raw.rsplit_once('=').ok_or_else(|| {
+            Fail::Usage(format!("--special `{}` must be TEXT=ID", printable(raw)))
+        })?;
         if text.is_empty() {
             return Err(Fail::Usage("--special needs text before `=`".to_owned()));
         }
@@ -563,23 +732,28 @@ fn parse_import(args: &[String]) -> Result<Command, Fail> {
             .map_err(|_| Fail::Usage("--special id is too large".to_owned()))?;
         specials.push((text.to_owned(), id));
     }
-    if format == Format::Hf && (pretokenizer.is_some() || !specials.is_empty()) {
-        return Err(Fail::Usage(
-            "Hugging Face files record their pretokenizer and specials; drop --pretokenizer and --special"
-                .to_owned(),
-        ));
-    }
-    if format == Format::Tiktoken && pretokenizer.is_none() {
-        return Err(Fail::Usage(
-            "--pretokenizer is required for tiktoken files".to_owned(),
-        ));
-    }
+    let format = match (format, pretokenizer) {
+        (Format::Hf, None) if specials.is_empty() => ImportFormat::Hf,
+        (Format::Hf, _) => {
+            return Err(Fail::Usage(
+                "Hugging Face files record their pretokenizer and specials; drop --pretokenizer and --special"
+                    .to_owned(),
+            ));
+        }
+        (Format::Tiktoken, Some(pretokenizer)) => ImportFormat::Tiktoken {
+            pretokenizer,
+            specials,
+        },
+        (Format::Tiktoken, None) => {
+            return Err(Fail::Usage(
+                "--pretokenizer is required for tiktoken files".to_owned(),
+            ));
+        }
+    };
     Ok(Command::Import(ImportArgs {
         format,
         input: required_path(&scanned, "input")?,
         output: required_path(&scanned, "output")?,
-        pretokenizer,
-        specials,
     }))
 }
 
@@ -601,34 +775,32 @@ fn parse_format(scanned: &Scanned) -> Result<Format, Fail> {
         Some("hf") => Ok(Format::Hf),
         Some("tiktoken") => Ok(Format::Tiktoken),
         Some(other) => Err(Fail::Usage(format!(
-            "--format must be hf or tiktoken, not `{other}`"
+            "--format must be hf or tiktoken, not `{}`",
+            printable(other)
         ))),
         None => Err(Fail::Usage("--format is required".to_owned())),
     }
 }
 
 /// At most one of the named input flags may be given.
-fn one_input<'a>(
-    scanned: &'a Scanned,
-    names: &[&'static str],
-) -> Result<Option<(&'static str, &'a str)>, Fail> {
-    let mut chosen = None;
+fn one_input(scanned: &Scanned, names: &[&str]) -> Result<(), Fail> {
+    let mut given = 0usize;
     for &name in names {
-        if let Some(value) = scanned.one(name)? {
-            if chosen.is_some() {
-                return Err(Fail::Usage(format!(
-                    "choose only one of {}",
-                    names
-                        .iter()
-                        .map(|n| format!("--{n}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )));
-            }
-            chosen = Some((name, value));
+        if scanned.one(name)?.is_some() {
+            given += 1;
         }
     }
-    Ok(chosen)
+    if given > 1 {
+        return Err(Fail::Usage(format!(
+            "choose only one of {}",
+            names
+                .iter()
+                .map(|n| format!("--{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    Ok(())
 }
 
 fn non_empty_all(scanned: &Scanned, name: &str) -> Result<Vec<String>, Fail> {
@@ -645,23 +817,39 @@ fn non_empty_all(scanned: &Scanned, name: &str) -> Result<Vec<String>, Fail> {
         .collect()
 }
 
+/// `text` with control and hidden characters escaped, cut to a short preview,
+/// so an argument echoed in an error cannot drive the terminal.
+fn printable(text: &str) -> String {
+    let escaped = tok_core::error::preview(text);
+    escaped
+        .strip_prefix('"')
+        .and_then(|rest| rest.rsplit_once('"'))
+        .map_or_else(|| escaped.clone(), |(inner, tail)| format!("{inner}{tail}"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Command, Fail, parse};
+    use super::{Command, DecodeInput, EncodeInput, Fail, ImportFormat, parse};
 
     fn args(text: &[&str]) -> Vec<String> {
         text.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn usage_error(text: &[&str]) -> String {
+        match parse(&args(text)) {
+            Err(Fail::Usage(message)) => message,
+            other => panic!("expected a usage error for {text:?}, got {other:?}"),
+        }
+    }
+
     #[test]
     fn train_requires_vocab_size_and_output() {
-        let error = parse(&args(&["train", "--output", "x.kdl"])).unwrap_err();
-        assert!(matches!(error, Fail::Usage(message) if message.contains("vocab-size")));
+        assert!(usage_error(&["train", "--output", "x.kdl"]).contains("vocab-size"));
     }
 
     #[test]
     fn repeated_single_flags_are_rejected() {
-        let error = parse(&args(&[
+        usage_error(&[
             "train",
             "--vocab-size",
             "300",
@@ -669,15 +857,12 @@ mod tests {
             "400",
             "--output",
             "m.kdl",
-        ]))
-        .unwrap_err();
-        assert!(matches!(error, Fail::Usage(_)));
+        ]);
     }
 
     #[test]
     fn unknown_flags_are_rejected_not_ignored() {
-        let error = parse(&args(&["encode", "--model", "m.kdl", "--bogus"])).unwrap_err();
-        assert!(matches!(error, Fail::Usage(message) if message.contains("--bogus")));
+        assert!(usage_error(&["encode", "--model", "m.kdl", "--bogus"]).contains("--bogus"));
     }
 
     #[test]
@@ -698,7 +883,7 @@ mod tests {
 
     #[test]
     fn tiktoken_import_needs_a_pretokenizer() {
-        let error = parse(&args(&[
+        let message = usage_error(&[
             "import",
             "--format",
             "tiktoken",
@@ -706,9 +891,8 @@ mod tests {
             "v.tiktoken",
             "--output",
             "m.kdl",
-        ]))
-        .unwrap_err();
-        assert!(matches!(error, Fail::Usage(message) if message.contains("pretokenizer")));
+        ]);
+        assert!(message.contains("pretokenizer"));
     }
 
     #[test]
@@ -729,15 +913,89 @@ mod tests {
         .unwrap() else {
             panic!("expected import");
         };
-        assert_eq!(import.specials, vec![("a=b".to_owned(), 100257)]);
+        let ImportFormat::Tiktoken { specials, .. } = import.format else {
+            panic!("expected tiktoken");
+        };
+        assert_eq!(specials, vec![("a=b".to_owned(), 100257)]);
     }
 
     #[test]
-    fn help_is_available_everywhere() {
+    fn help_is_available_everywhere_but_takes_no_arguments() {
         assert!(matches!(
             parse(&args(&["train", "--help"])).unwrap(),
             Command::Help
         ));
         assert!(matches!(parse(&args(&[])).unwrap(), Command::Help));
+        assert!(matches!(parse(&args(&["help"])).unwrap(), Command::Help));
+        assert!(usage_error(&["help", "--bogus"]).contains("--bogus"));
+        assert!(usage_error(&["--help", "train"]).contains("train"));
+    }
+
+    #[test]
+    fn switches_take_no_value_and_appear_once() {
+        assert!(
+            usage_error(&["vocab", "--model", "m.kdl", "--all=true"])
+                .contains("does not take a value")
+        );
+        assert!(usage_error(&["vocab", "--model", "m.kdl", "--all", "--all"]).contains("twice"));
+    }
+
+    #[test]
+    fn empty_paths_are_usage_errors() {
+        assert!(usage_error(&["encode", "--model", "m.kdl", "--file", ""]).contains("--file"));
+        assert!(usage_error(&["encode", "--model", "m.kdl", "--batch", ""]).contains("--batch"));
+        assert!(usage_error(&["decode", "--model", "m.kdl", "--file", ""]).contains("--file"));
+        usage_error(&["train", "--vocab-size", "300", "--output", "m.kdl", ""]);
+    }
+
+    #[test]
+    fn inputs_are_exclusive_and_typed_per_command() {
+        usage_error(&["encode", "--model", "m", "--text", "a", "--file", "f"]);
+        usage_error(&["decode", "--model", "m", "--ids", "1", "--file", "f"]);
+        usage_error(&["decode", "--model", "m", "--text", "a"]);
+        usage_error(&["encode", "--model", "m", "--ids", "1"]);
+        let Command::Encode(encode) =
+            parse(&args(&["encode", "--model", "m", "--batch", "b"])).unwrap()
+        else {
+            panic!("expected encode");
+        };
+        assert!(matches!(encode.input, EncodeInput::Batch(_)));
+        let Command::Decode(decode) = parse(&args(&["decode", "--model", "m"])).unwrap() else {
+            panic!("expected decode");
+        };
+        assert!(matches!(decode.input, DecodeInput::Stdin));
+    }
+
+    #[test]
+    fn sizes_accept_binary_suffixes_and_refuse_zero_and_overflow() {
+        let Command::Encode(encode) = parse(&args(&[
+            "encode",
+            "--model",
+            "m",
+            "--max-input-bytes",
+            "3M",
+        ]))
+        .unwrap() else {
+            panic!("expected encode");
+        };
+        assert_eq!(encode.max_input_bytes, 3 << 20);
+        for bad in [
+            "0",
+            "0K",
+            "",
+            "K",
+            "12Q",
+            "-1",
+            "99999999999999999999",
+            "16777216T",
+        ] {
+            usage_error(&["encode", "--model", "m", "--max-input-bytes", bad]);
+        }
+    }
+
+    #[test]
+    fn echoed_arguments_are_escaped() {
+        let message = usage_error(&["\u{1b}[31mred"]);
+        assert!(!message.contains('\u{1b}'), "{message}");
     }
 }

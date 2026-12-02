@@ -1,11 +1,12 @@
 //! Byte-accelerated scanners for the `Gpt2`, `Subword`, and `Superword`
 //! pretokenizers, each verified against its `fancy-regex` pattern.
 
-use crate::cl100k::{char_at, finish_whitespace, run_newlines};
+use crate::cl100k::finish_whitespace;
 use crate::classes::{
-    icase_contraction_len, is_ascii_other, is_ascii_space, is_letter, is_mark, is_number, is_space,
-    is_subword_lower, is_subword_upper,
+    icase_contraction_len, is_ascii_other, is_ascii_space, is_letter, is_mark, is_number, is_other,
+    is_space, is_subword_lower, is_subword_upper,
 };
+use crate::scan::{char_at, run_letters, run_other, scan_pred, space_run};
 
 /// Split `text` according to [`crate::Pretokenizer::Gpt2`].
 pub(crate) fn split_gpt2<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) {
@@ -32,6 +33,7 @@ pub(crate) fn split_superword<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) 
     let bytes = text.as_bytes();
     let mut last = 0;
     let mut pos = 0;
+    let mut no_newline_until = 0;
     while pos < bytes.len() {
         let b = bytes[pos];
         // Fast skip over letters and apostrophes, which never begin a match in
@@ -40,7 +42,7 @@ pub(crate) fn split_superword<'a>(text: &'a str, mut emit: impl FnMut(&'a str)) 
             pos += 1;
             continue;
         }
-        if let Some(match_end) = superword_match_at(text, bytes, pos) {
+        if let Some(match_end) = superword_match_at(text, bytes, pos, &mut no_newline_until) {
             if pos > last {
                 emit(&text[last..pos]);
             }
@@ -79,16 +81,19 @@ fn gpt2_piece_end(text: &str, start: usize) -> usize {
     // 2. ` ?\p{L}+`
     if b0 < 0x80 {
         if b0.is_ascii_alphabetic() {
-            return scan_pred(text, bytes, start + 1, u8::is_ascii_alphabetic, is_letter);
+            return run_letters(text, bytes, start + 1);
         }
         if b0 == b' '
             && let Some(&b1) = bytes.get(start + 1)
         {
             if b1.is_ascii_alphabetic() {
-                return scan_pred(text, bytes, start + 2, u8::is_ascii_alphabetic, is_letter);
+                return run_letters(text, bytes, start + 2);
             }
-            if b1 >= 0x80 && char_at(text, start + 1).is_some_and(is_letter) {
-                return scan_pred(text, bytes, start + 1, u8::is_ascii_alphabetic, is_letter);
+            if b1 >= 0x80
+                && let Some(next) = char_at(text, start + 1)
+                && is_letter(next)
+            {
+                return run_letters(text, bytes, start + 1 + next.len_utf8());
             }
         }
 
@@ -102,8 +107,12 @@ fn gpt2_piece_end(text: &str, start: usize) -> usize {
             if b1.is_ascii_digit() {
                 return scan_pred(text, bytes, start + 2, u8::is_ascii_digit, is_number);
             }
-            if b1 >= 0x80 && char_at(text, start + 1).is_some_and(is_number) {
-                return scan_pred(text, bytes, start + 1, u8::is_ascii_digit, is_number);
+            if b1 >= 0x80
+                && let Some(next) = char_at(text, start + 1)
+                && is_number(next)
+            {
+                let after = start + 1 + next.len_utf8();
+                return scan_pred(text, bytes, after, u8::is_ascii_digit, is_number);
             }
         }
 
@@ -111,10 +120,13 @@ fn gpt2_piece_end(text: &str, start: usize) -> usize {
         let body = if b0 == b' ' { start + 1 } else { start };
         if let Some(&bb) = bytes.get(body) {
             if is_ascii_other(bb) {
-                return scan_pred(text, bytes, body + 1, |c| is_ascii_other(*c), is_gpt2_other);
+                return run_other(text, bytes, body + 1);
             }
-            if bb >= 0x80 && char_at(text, body).is_some_and(is_gpt2_other) {
-                return scan_pred(text, bytes, body, |c| is_ascii_other(*c), is_gpt2_other);
+            if bb >= 0x80
+                && let Some(next) = char_at(text, body)
+                && is_other(next)
+            {
+                return run_other(text, bytes, body + next.len_utf8());
             }
         }
 
@@ -126,13 +138,7 @@ fn gpt2_piece_end(text: &str, start: usize) -> usize {
         return text.len();
     };
     if is_letter(first) {
-        return scan_pred(
-            text,
-            bytes,
-            start + first.len_utf8(),
-            u8::is_ascii_alphabetic,
-            is_letter,
-        );
+        return run_letters(text, bytes, start + first.len_utf8());
     }
     if is_number(first) {
         return scan_pred(
@@ -143,14 +149,8 @@ fn gpt2_piece_end(text: &str, start: usize) -> usize {
             is_number,
         );
     }
-    if is_gpt2_other(first) {
-        return scan_pred(
-            text,
-            bytes,
-            start + first.len_utf8(),
-            |c| is_ascii_other(*c),
-            is_gpt2_other,
-        );
+    if is_other(first) {
+        return run_other(text, bytes, start + first.len_utf8());
     }
     gpt2_whitespace(text, bytes, start)
 }
@@ -165,39 +165,10 @@ fn gpt2_contraction_len(rest: &[u8]) -> Option<usize> {
     matches!((b1, b2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')).then_some(3)
 }
 
-#[inline]
-fn is_gpt2_other(ch: char) -> bool {
-    !is_space(ch) && !is_letter(ch) && !is_number(ch)
-}
-
+/// Resolve `\s+(?!\S)|\s+` starting at `start`.
 #[inline]
 fn gpt2_whitespace(text: &str, bytes: &[u8], start: usize) -> usize {
-    let mut end = start;
-    let mut prev_start = start;
-    while end < bytes.len() {
-        let b = bytes[end];
-        if b < 0x80 {
-            if !is_ascii_space(b) {
-                break;
-            }
-            prev_start = end;
-            end += 1;
-        } else {
-            let Some(ch) = char_at(text, end) else { break };
-            if !is_space(ch) {
-                break;
-            }
-            prev_start = end;
-            end += ch.len_utf8();
-        }
-    }
-    if end == bytes.len() {
-        return end;
-    }
-    if prev_start > start {
-        return prev_start;
-    }
-    end
+    space_run(text, bytes, start).trailing_or_all(start, bytes.len())
 }
 
 // ---------------------------------------------------------------------------
@@ -209,7 +180,8 @@ fn subword_piece_end(text: &str, start: usize) -> usize {
     let bytes = text.as_bytes();
     let b0 = bytes[start];
 
-    // Fast ASCII path for lowercase and Titlecase words (` let`, `fn`, `Self`).
+    // Fast ASCII path for lowercase words (`let`, ` fn`). Other starts,
+    // including Titlecase (`Self`), take the general path below.
     if b0.is_ascii_lowercase() {
         let end = scan_subword_lower(text, bytes, start + 1);
         return with_icase_contraction(text, end);
@@ -342,8 +314,18 @@ fn run_newlines_and_slashes(bytes: &[u8], mut end: usize) -> usize {
 
 /// Match `SUPERWORD_PATTERN` anchored at `pos`, or return `None` if no
 /// alternative matches there.
+///
+/// `no_newline_until` is the end of the last whitespace run found to hold no
+/// `\r` or `\n`. Every later position inside that run ends at the same place,
+/// so Alt 3 is skipped there instead of rescanning the run from each position,
+/// which would be quadratic on a long run of tabs or Unicode spaces.
 #[inline]
-fn superword_match_at(text: &str, bytes: &[u8], pos: usize) -> Option<usize> {
+fn superword_match_at(
+    text: &str,
+    bytes: &[u8],
+    pos: usize,
+    no_newline_until: &mut usize,
+) -> Option<usize> {
     let b0 = bytes[pos];
     if b0 < 0x80 {
         // Alt 1: `\p{N}`
@@ -362,17 +344,24 @@ fn superword_match_at(text: &str, bytes: &[u8], pos: usize) -> Option<usize> {
                 let end = scan_super_punct(text, bytes, pos + 2);
                 return Some(run_newlines_and_slashes(bytes, end));
             }
-            if b1 >= 0x80 && char_at(text, pos + 1).is_some_and(is_super_punct) {
-                let end = scan_super_punct(text, bytes, pos + 1);
+            if b1 >= 0x80
+                && let Some(next) = char_at(text, pos + 1)
+                && is_super_punct(next)
+            {
+                let end = scan_super_punct(text, bytes, pos + 1 + next.len_utf8());
                 return Some(run_newlines_and_slashes(bytes, end));
             }
         }
         // Alt 3: `\s*[\r\n]+`
         if b0 == b'\r' || b0 == b'\n' {
-            return Some(last_newline_in_space_run(text, bytes, pos).unwrap_or(pos + 1));
+            return Some(
+                space_run(text, bytes, pos)
+                    .last_newline_end
+                    .unwrap_or(pos + 1),
+            );
         }
         if is_ascii_space(b0) {
-            if let Some(nl_end) = last_newline_in_space_run(text, bytes, pos) {
+            if let Some(nl_end) = newline_in_run(text, bytes, pos, no_newline_until) {
                 return Some(nl_end);
             }
             // Alt 4: ` +(?!\S)`
@@ -395,8 +384,26 @@ fn superword_match_at(text: &str, bytes: &[u8], pos: usize) -> Option<usize> {
         return Some(run_newlines_and_slashes(bytes, end));
     }
     // Non-ASCII whitespace: only Alt 3 (`\s*[\r\n]+`) can start here.
-    let _ = run_newlines;
-    last_newline_in_space_run(text, bytes, pos)
+    newline_in_run(text, bytes, pos, no_newline_until)
+}
+
+/// Alt 3 at `pos`, skipping the scan inside a run already known to hold no
+/// newline and remembering the end of a run that turns out to hold none.
+#[inline]
+fn newline_in_run(
+    text: &str,
+    bytes: &[u8],
+    pos: usize,
+    no_newline_until: &mut usize,
+) -> Option<usize> {
+    if pos < *no_newline_until {
+        return None;
+    }
+    let run = space_run(text, bytes, pos);
+    if run.last_newline_end.is_none() {
+        *no_newline_until = run.end;
+    }
+    run.last_newline_end
 }
 
 #[inline]
@@ -418,32 +425,6 @@ fn scan_super_punct(text: &str, bytes: &[u8], from: usize) -> usize {
         |c| is_ascii_super_punct(*c),
         is_super_punct,
     )
-}
-
-/// End of the last `[\r\n]` inside the whitespace run beginning at `pos`, if any.
-#[inline]
-fn last_newline_in_space_run(text: &str, bytes: &[u8], pos: usize) -> Option<usize> {
-    let mut end = pos;
-    let mut last_nl = None;
-    while end < bytes.len() {
-        let b = bytes[end];
-        if b < 0x80 {
-            if !is_ascii_space(b) {
-                break;
-            }
-            end += 1;
-            if b == b'\r' || b == b'\n' {
-                last_nl = Some(end);
-            }
-        } else {
-            let Some(ch) = char_at(text, end) else { break };
-            if !is_space(ch) {
-                break;
-            }
-            end += ch.len_utf8();
-        }
-    }
-    last_nl
 }
 
 /// Match ` +(?!\S)` anchored at `pos`, where `bytes[pos] == b' '` and the
@@ -470,98 +451,43 @@ fn space_lookahead_match(text: &str, bytes: &[u8], pos: usize) -> Option<usize> 
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared byte+char run helper
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn scan_pred(
-    text: &str,
-    bytes: &[u8],
-    mut end: usize,
-    ascii_pred: impl Fn(&u8) -> bool,
-    char_pred: impl Fn(char) -> bool,
-) -> usize {
-    while end < bytes.len() && bytes[end] < 0x80 && ascii_pred(&bytes[end]) {
-        end += 1;
-    }
-    while end < bytes.len() && bytes[end] >= 0x80 {
-        let Some(ch) = char_at(text, end) else { break };
-        if !char_pred(ch) {
-            break;
-        }
-        end += ch.len_utf8();
-        while end < bytes.len() && bytes[end] < 0x80 && ascii_pred(&bytes[end]) {
-            end += 1;
-        }
-    }
-    end
-}
-
 #[cfg(test)]
 mod tests {
-    use fancy_regex::Regex;
-
-    use crate::pretokenize::{GPT2_PATTERN, SUBWORD_PATTERN, SUPERWORD_PATTERN};
+    use crate::Pretokenizer;
 
     use super::{split_gpt2, split_subword, split_superword};
 
-    fn regex_pieces(regex: &Regex, text: &str) -> Vec<String> {
+    fn check_one<'a>(
+        pretokenizer: Pretokenizer,
+        split: impl Fn(&'a str, &mut dyn FnMut(&'a str)),
+        text: &'a str,
+    ) {
         let mut pieces = Vec::new();
-        let mut last = 0;
-        for found in regex.find_iter(text) {
-            let found = found.unwrap();
-            if found.start() > last {
-                pieces.push(text[last..found.start()].to_owned());
-            }
-            if found.end() > found.start() {
-                pieces.push(found.as_str().to_owned());
-            }
-            last = found.end();
-        }
-        if last < text.len() {
-            pieces.push(text[last..].to_owned());
-        }
-        pieces
-    }
-
-    struct CompiledRegexes {
-        gpt2: Regex,
-        subword: Regex,
-        superword: Regex,
-    }
-
-    impl CompiledRegexes {
-        fn new() -> Self {
-            Self {
-                gpt2: Regex::new(GPT2_PATTERN).unwrap(),
-                subword: Regex::new(SUBWORD_PATTERN).unwrap(),
-                superword: Regex::new(SUPERWORD_PATTERN).unwrap(),
-            }
-        }
-    }
-
-    fn check_all(re: &CompiledRegexes, text: &str) {
-        let mut gpt2 = Vec::new();
-        split_gpt2(text, |p| gpt2.push(p.to_owned()));
-        assert_eq!(gpt2, regex_pieces(&re.gpt2, text), "gpt2 on {text:?}");
-
-        let mut sub = Vec::new();
-        split_subword(text, |p| sub.push(p.to_owned()));
-        assert_eq!(sub, regex_pieces(&re.subword, text), "subword on {text:?}");
-
-        let mut sup = Vec::new();
-        split_superword(text, |p| sup.push(p.to_owned()));
+        split(text, &mut |piece| pieces.push(piece));
         assert_eq!(
-            sup,
-            regex_pieces(&re.superword, text),
-            "superword on {text:?}"
+            pieces,
+            pretokenizer.split_regex(text).unwrap(),
+            "{} on {text:?}",
+            pretokenizer.name()
+        );
+    }
+
+    fn check_all(text: &str) {
+        check_one(Pretokenizer::Gpt2, |t, emit| split_gpt2(t, emit), text);
+        check_one(
+            Pretokenizer::Subword,
+            |t, emit| split_subword(t, emit),
+            text,
+        );
+        check_one(
+            Pretokenizer::Superword,
+            |t, emit| split_superword(t, emit),
+            text,
         );
     }
 
     #[test]
     fn tricky_edge_cases_match_regexes() {
-        let re = CompiledRegexes::new();
         for text in [
             "",
             "hello world",
@@ -580,8 +506,33 @@ mod tests {
             "123456 \u{0663}\u{ff10}",
             "e\u{301}\u{301}x 👋👋",
         ] {
-            check_all(&re, text);
+            check_all(text);
         }
+    }
+
+    #[test]
+    fn long_newline_free_whitespace_runs_match_regexes() {
+        for unit in ["\t", "\u{a0}", " \t", "\t ", "\u{3000} ", "  \t", "x\t"] {
+            for tail in ["", "a", "\n", " b", "\t\n"] {
+                check_all(&format!("{}{tail}", unit.repeat(300)));
+            }
+        }
+    }
+
+    #[test]
+    fn superword_whitespace_runs_scan_in_linear_time() {
+        // 400 KB of tabs took over 30 seconds when every position rescanned
+        // the run; now it is one pass.
+        let text = "\t".repeat(400_000) + " \u{a0}".repeat(100_000).as_str();
+        let started = std::time::Instant::now();
+        let mut pieces = 0usize;
+        split_superword(&text, |_| pieces += 1);
+        assert!(pieces > 0);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -592,7 +543,6 @@ mod tests {
             "\u{17F}", "re", "RE", "ve", "ll", "d", "t", "m", "!", "?", "/", "//", "-", "\u{301}",
             "\u{200d}", "🙂", "+", "_",
         ];
-        let re = CompiledRegexes::new();
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut next = move || {
             state ^= state << 13;
@@ -607,7 +557,7 @@ mod tests {
                 let pick = (next() % ALPHABET.len() as u64) as usize;
                 text.push_str(ALPHABET[pick]);
             }
-            check_all(&re, &text);
+            check_all(&text);
         }
     }
 }

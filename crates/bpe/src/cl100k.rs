@@ -6,9 +6,8 @@
 //! direct byte loops over ASCII runs so common text avoids UTF-8 decoding and
 //! regex engine dispatch.
 
-use crate::classes::{
-    icase_contraction_len, is_ascii_other, is_ascii_space, is_letter, is_number, is_space,
-};
+use crate::classes::{icase_contraction_len, is_ascii_space, is_letter, is_number, is_other};
+use crate::scan::{char_at, run_letters, run_other, space_run};
 
 /// Call `emit` for each piece of `text`, in order. The pieces concatenate back
 /// to `text`, and none is empty.
@@ -105,8 +104,11 @@ fn piece_end(text: &str, start: usize) -> usize {
                 if BYTE_TAG[usize::from(b1)] == TAG_LETTER {
                     return run_letters(text, bytes, start + 2);
                 }
-                if b1 >= 0x80 && char_at(text, start + 1).is_some_and(is_letter) {
-                    return run_letters(text, bytes, start + 1);
+                if b1 >= 0x80
+                    && let Some(next) = char_at(text, start + 1)
+                    && is_letter(next)
+                {
+                    return run_letters(text, bytes, start + 1 + next.len_utf8());
                 }
             }
             let end = run_other(text, bytes, start + 1);
@@ -120,8 +122,11 @@ fn piece_end(text: &str, start: usize) -> usize {
                 if BYTE_TAG[usize::from(b1)] == TAG_LETTER {
                     return run_letters(text, bytes, start + 2);
                 }
-                if b1 >= 0x80 && char_at(text, start + 1).is_some_and(is_letter) {
-                    return run_letters(text, bytes, start + 1);
+                if b1 >= 0x80
+                    && let Some(next) = char_at(text, start + 1)
+                    && is_letter(next)
+                {
+                    return run_letters(text, bytes, start + 1 + next.len_utf8());
                 }
             }
             let end = run_other(text, bytes, start + 1);
@@ -142,8 +147,11 @@ fn piece_end(text: &str, start: usize) -> usize {
                 if BYTE_TAG[usize::from(b1)] == TAG_LETTER {
                     return run_letters(text, bytes, start + 2);
                 }
-                if b1 >= 0x80 && char_at(text, start + 1).is_some_and(is_letter) {
-                    return run_letters(text, bytes, start + 1);
+                if b1 >= 0x80
+                    && let Some(next) = char_at(text, start + 1)
+                    && is_letter(next)
+                {
+                    return run_letters(text, bytes, start + 1 + next.len_utf8());
                 }
             }
             finish_whitespace(text, bytes, start)
@@ -157,8 +165,10 @@ fn piece_end(text: &str, start: usize) -> usize {
             }
             if !is_number(first) {
                 let after = start + first.len_utf8();
-                if char_at(text, after).is_some_and(is_letter) {
-                    return run_letters(text, bytes, after);
+                if let Some(next) = char_at(text, after)
+                    && is_letter(next)
+                {
+                    return run_letters(text, bytes, after + next.len_utf8());
                 }
             }
             if is_number(first) {
@@ -171,24 +181,6 @@ fn piece_end(text: &str, start: usize) -> usize {
             finish_whitespace(text, bytes, start)
         }
     }
-}
-
-#[inline]
-fn run_letters(text: &str, bytes: &[u8], mut end: usize) -> usize {
-    while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
-        end += 1;
-    }
-    while end < bytes.len() && bytes[end] >= 0x80 {
-        let Some(ch) = char_at(text, end) else { break };
-        if !is_letter(ch) {
-            break;
-        }
-        end += ch.len_utf8();
-        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
-            end += 1;
-        }
-    }
-    end
 }
 
 #[inline]
@@ -213,25 +205,7 @@ fn run_numbers_3(text: &str, bytes: &[u8], mut end: usize, mut taken: usize) -> 
 }
 
 #[inline]
-fn run_other(text: &str, bytes: &[u8], mut end: usize) -> usize {
-    while end < bytes.len() && is_ascii_other(bytes[end]) {
-        end += 1;
-    }
-    while end < bytes.len() && bytes[end] >= 0x80 {
-        let Some(ch) = char_at(text, end) else { break };
-        if !is_other(ch) {
-            break;
-        }
-        end += ch.len_utf8();
-        while end < bytes.len() && is_ascii_other(bytes[end]) {
-            end += 1;
-        }
-    }
-    end
-}
-
-#[inline]
-pub(crate) fn run_newlines(bytes: &[u8], mut end: usize) -> usize {
+fn run_newlines(bytes: &[u8], mut end: usize) -> usize {
     while end < bytes.len() && matches!(bytes[end], b'\r' | b'\n') {
         end += 1;
     }
@@ -241,95 +215,33 @@ pub(crate) fn run_newlines(bytes: &[u8], mut end: usize) -> usize {
 /// Resolve `\s*[\r\n]+|\s+(?!\S)|\s+` starting at `start` in a single pass.
 #[inline]
 pub(crate) fn finish_whitespace(text: &str, bytes: &[u8], start: usize) -> usize {
-    let mut end = start;
-    let mut last_newline = None;
-    let mut prev_start = start;
-    while end < bytes.len() {
-        let b = bytes[end];
-        if b < 0x80 {
-            if !is_ascii_space(b) {
-                break;
-            }
-            prev_start = end;
-            end += 1;
-            if b == b'\r' || b == b'\n' {
-                last_newline = Some(end);
-            }
-        } else {
-            let Some(ch) = char_at(text, end) else { break };
-            if !is_space(ch) {
-                break;
-            }
-            prev_start = end;
-            end += ch.len_utf8();
-        }
-    }
-    if let Some(nl_end) = last_newline {
-        return nl_end;
-    }
-    if end == bytes.len() {
-        return end;
-    }
-    if prev_start > start {
-        return prev_start;
-    }
-    end
-}
-
-#[inline]
-fn is_other(ch: char) -> bool {
-    !is_space(ch) && !is_letter(ch) && !is_number(ch)
-}
-
-#[inline]
-pub(crate) fn char_at(text: &str, at: usize) -> Option<char> {
-    text.get(at..)?.chars().next()
+    let run = space_run(text, bytes, start);
+    run.last_newline_end
+        .unwrap_or_else(|| run.trailing_or_all(start, bytes.len()))
 }
 
 #[cfg(test)]
 mod tests {
-    use fancy_regex::Regex;
-
-    use crate::pretokenize::CL100K_PATTERN;
+    use crate::Pretokenizer;
 
     use super::split;
 
-    fn regex_pieces(regex: &Regex, text: &str) -> Vec<String> {
+    fn scanner_pieces(text: &str) -> Vec<&str> {
         let mut pieces = Vec::new();
-        let mut last = 0;
-        for found in regex.find_iter(text) {
-            let found = found.unwrap();
-            if found.start() > last {
-                pieces.push(text[last..found.start()].to_owned());
-            }
-            if found.end() > found.start() {
-                pieces.push(found.as_str().to_owned());
-            }
-            last = found.end();
-        }
-        if last < text.len() {
-            pieces.push(text[last..].to_owned());
-        }
+        split(text, |piece| pieces.push(piece));
         pieces
     }
 
-    fn scanner_pieces(text: &str) -> Vec<String> {
-        let mut pieces = Vec::new();
-        split(text, |piece| pieces.push(piece.to_owned()));
-        pieces
-    }
-
-    fn assert_same(regex: &Regex, text: &str) {
+    fn assert_same(text: &str) {
         assert_eq!(
             scanner_pieces(text),
-            regex_pieces(regex, text),
+            Pretokenizer::Cl100k.split_regex(text).unwrap(),
             "scanner and regex disagree on {text:?}"
         );
     }
 
     #[test]
     fn hand_picked_cases() {
-        let regex = Regex::new(CL100K_PATTERN).unwrap();
         for text in [
             "",
             "hello world",
@@ -345,7 +257,7 @@ mod tests {
             "!!!\n\n???  ",
             "\u{2160}\u{0663}\u{ff10} ǅx",
         ] {
-            assert_same(&regex, text);
+            assert_same(text);
         }
     }
 
@@ -356,7 +268,6 @@ mod tests {
             "\n", "\r", "\r\n", "\u{a0}", "\u{2028}", "\u{3000}", "'", "s", "S", "\u{17F}", "re",
             "ve", "ll", "d", "t", "m", "!", "?", "/", "-", "\u{301}", "\u{200d}", "🙂", "+", "_",
         ];
-        let regex = Regex::new(CL100K_PATTERN).unwrap();
         let mut state: u64 = 0x2545_F491_4F6C_DD1D;
         let mut next = move || {
             state ^= state << 13;
@@ -371,7 +282,7 @@ mod tests {
                 let pick = (next() % ALPHABET.len() as u64) as usize;
                 text.push_str(ALPHABET[pick]);
             }
-            assert_same(&regex, &text);
+            assert_same(&text);
         }
     }
 

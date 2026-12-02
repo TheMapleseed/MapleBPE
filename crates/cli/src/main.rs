@@ -7,35 +7,40 @@ mod commands;
 
 use std::process::ExitCode;
 
+use commands::status;
+
 fn main() -> ExitCode {
     let raw = match unicode_args() {
         Ok(args) => args,
         Err(message) => {
-            eprintln!("error: {message}");
+            status(&format!("error: {message}"));
             return ExitCode::from(2);
         }
     };
     let parsed = match args::parse(&raw) {
         Ok(command) => command,
         Err(failure) => {
-            eprintln!("error: {failure}");
+            status(&format!("error: {failure}"));
             return ExitCode::from(failure.exit_code());
         }
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let runtime = match tokio::runtime::Builder::new_multi_thread().build() {
         Ok(rt) => rt,
         Err(error) => {
-            eprintln!("error: {error}");
+            status(&format!("error: starting the async runtime: {error}"));
             return ExitCode::from(1);
         }
     };
-    match runtime.block_on(commands::run(parsed)) {
+    let outcome = runtime.block_on(commands::run(parsed));
+    // A blocking stdin read cannot be cancelled; waiting for it would hang the
+    // exit until the user sends EOF. Everything the command needed has
+    // finished by now, so leftover tasks are abandoned.
+    runtime.shutdown_background();
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
+        Err(failure) if failure.is_broken_pipe() => ExitCode::SUCCESS,
         Err(failure) => {
-            eprintln!("error: {failure}");
+            status(&format!("error: {failure}"));
             ExitCode::from(failure.exit_code())
         }
     }

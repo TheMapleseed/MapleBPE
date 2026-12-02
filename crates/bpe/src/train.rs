@@ -22,9 +22,9 @@ use tok_core::limits::{
     BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE,
 };
 use tok_core::special::validate_contents;
-use tok_core::{Error, HiddenPolicy, Security, SpecialToken, hidden, parallel};
+use tok_core::{Error, HiddenPolicy, Security, SpecialToken, parallel};
 
-use crate::merge::{MergeTable, Scratch};
+use crate::merge::{IDENTITY_BYTE_IDS, MergeTable, Scratch};
 use crate::model::{Bpe, Merge, Parts};
 use crate::pretokenize::Pretokenizer;
 
@@ -91,13 +91,17 @@ pub struct Config<'a> {
     pub transition: Transition,
     /// How hidden or invisible characters in the corpus are handled.
     pub hidden: HiddenPolicy,
+    /// Whether space lookalikes are folded to U+0020 in the corpus and in
+    /// every input the trained model encodes (see [`tok_core::spaces`]).
+    pub fold_spaces: bool,
     /// Worker threads for counting and encoding. `0` picks automatically.
     pub threads: usize,
 }
 
 impl<'a> Config<'a> {
     /// The recommended configuration: SuperBPE with [`Transition::Modern`],
-    /// rejecting hidden characters, with automatic threading.
+    /// rejecting hidden characters, without space folding, with automatic
+    /// threading.
     #[must_use]
     pub const fn new(vocab_size: usize, special_tokens: &'a [&'a str]) -> Self {
         Self {
@@ -105,7 +109,18 @@ impl<'a> Config<'a> {
             special_tokens,
             transition: Transition::Modern,
             hidden: HiddenPolicy::Reject,
+            fold_spaces: false,
             threads: 0,
+        }
+    }
+
+    /// The security settings recorded in the trained model.
+    #[must_use]
+    pub const fn security(&self) -> Security {
+        Security {
+            hidden: self.hidden,
+            parse_specials: false,
+            fold_spaces: self.fold_spaces,
         }
     }
 }
@@ -150,10 +165,17 @@ impl Ord for Cand {
     }
 }
 
+/// Pair counts, the words each pair may occur in, and a max-heap of candidates.
+///
+/// `index` may list a word that no longer holds the pair (re-targeting such a
+/// word changes nothing); it never misses a word that does.
 struct Pairs {
     stats: HashMap<(u32, u32), u64>,
     index: HashMap<(u32, u32), HashSet<usize>>,
     heap: BinaryHeap<Cand>,
+    /// Pairs refused by the `blocked` test. Pair bytes never change, so they
+    /// stay refused and are kept out of the heap.
+    blocked: HashSet<(u32, u32)>,
 }
 
 impl Pairs {
@@ -162,6 +184,7 @@ impl Pairs {
             stats: HashMap::new(),
             index: HashMap::new(),
             heap: BinaryHeap::new(),
+            blocked: HashSet::new(),
         }
     }
 
@@ -187,29 +210,34 @@ impl Pairs {
     fn refill(&mut self) {
         self.heap.clear();
         for (&(left, right), &count) in &self.stats {
-            self.heap.push(Cand { count, left, right });
+            if !self.blocked.contains(&(left, right)) {
+                self.heap.push(Cand { count, left, right });
+            }
         }
     }
 
     /// Pop the best pair that is current and allowed.
     ///
-    /// Every pair in `stats` always has a heap entry with its current count.
-    /// Stale entries are discarded. A pair rejected by `blocked` is discarded
-    /// too: pair bytes never change, so it stays blocked.
+    /// Every allowed pair in `stats` always has a heap entry with its current
+    /// count. Stale entries are discarded. A pair rejected by `blocked` is
+    /// remembered and never offered again: pair bytes never change, so it
+    /// stays blocked.
     fn best_pair(&mut self, blocked: impl Fn((u32, u32)) -> bool) -> Option<(u32, u32)> {
         if self.stats.is_empty() {
             self.heap.clear();
             return None;
         }
-        if self.heap.len() > self.stats.len().saturating_mul(4).max(64) {
+        let live = self.stats.len().saturating_sub(self.blocked.len());
+        if self.heap.len() > live.saturating_mul(4).max(64) {
             self.refill();
         }
         while let Some(cand) = self.heap.pop() {
             let pair = (cand.left, cand.right);
-            if self.stats.get(&pair) != Some(&cand.count) {
+            if self.stats.get(&pair) != Some(&cand.count) || self.blocked.contains(&pair) {
                 continue;
             }
             if blocked(pair) {
+                self.blocked.insert(pair);
                 continue;
             }
             return Some(pair);
@@ -224,27 +252,54 @@ impl Pairs {
             .unwrap_or_default()
     }
 
+    /// Apply `merge` to `word` in place and update the pair counts.
+    ///
+    /// Only pairs next to a merged occurrence change, so the word is walked
+    /// once and only those changes are recorded, rather than recounting every
+    /// pair of the word before and after. Changes are measured against the
+    /// word as already rewritten up to that point, so back-to-back occurrences
+    /// (`a a a a` merging `a a`) are counted exactly once.
     fn retarget(&mut self, word: &mut Word, word_idx: usize, merge: Merge) -> Result<(), Error> {
-        let old_counts = pair_counts(&word.ids)?;
-        let new_ids = apply_merge(&word.ids, merge.left, merge.right, merge.id);
-        let new_counts = pair_counts(&new_ids)?;
+        let Merge { left, right, id } = merge;
+        let ids = &mut word.ids;
+        let mut delta: HashMap<(u32, u32), i64> = HashMap::new();
+        let mut bump = |pair: (u32, u32), by: i64| *delta.entry(pair).or_insert(0) += by;
+        let (mut read, mut write) = (0usize, 0usize);
+        while read < ids.len() {
+            if read + 1 < ids.len() && ids[read] == left && ids[read + 1] == right {
+                if let Some(&prev) = write.checked_sub(1).and_then(|at| ids.get(at)) {
+                    bump((prev, left), -1);
+                    bump((prev, id), 1);
+                }
+                bump((left, right), -1);
+                if let Some(&next) = ids.get(read + 2) {
+                    bump((right, next), -1);
+                    bump((id, next), 1);
+                }
+                ids[write] = id;
+                read += 2;
+            } else {
+                ids[write] = ids[read];
+                read += 1;
+            }
+            write += 1;
+        }
+        ids.truncate(write);
 
-        let mut keys = HashSet::with_capacity(old_counts.len() + new_counts.len());
-        keys.extend(old_counts.keys().copied());
-        keys.extend(new_counts.keys().copied());
-
-        for pair in keys {
-            let before = old_counts.get(&pair).copied().unwrap_or(0);
-            let after = new_counts.get(&pair).copied().unwrap_or(0);
-            if before == after {
+        for (pair, change) in delta {
+            if change == 0 {
                 continue;
             }
-            let before_w = before.checked_mul(word.freq).ok_or(Error::CountOverflow)?;
-            let after_w = after.checked_mul(word.freq).ok_or(Error::CountOverflow)?;
-            self.apply_change(pair, before_w, after_w, word_idx, after > 0)?;
+            let weighted = change
+                .unsigned_abs()
+                .checked_mul(word.freq)
+                .ok_or(Error::CountOverflow)?;
+            if change > 0 {
+                self.apply_change(pair, 0, weighted, word_idx, true)?;
+            } else {
+                self.apply_change(pair, weighted, 0, word_idx, false)?;
+            }
         }
-
-        word.ids = new_ids;
         Ok(())
     }
 
@@ -254,7 +309,7 @@ impl Pairs {
         before_w: u64,
         after_w: u64,
         word_idx: usize,
-        after_present: bool,
+        gained: bool,
     ) -> Result<(), Error> {
         let current = self.stats.get(&pair).copied().unwrap_or(0);
         let without = current
@@ -268,19 +323,15 @@ impl Pairs {
         }
 
         self.stats.insert(pair, next);
-        self.heap.push(Cand {
-            count: next,
-            left: pair.0,
-            right: pair.1,
-        });
-        let set = self.index.entry(pair).or_default();
-        if after_present {
-            set.insert(word_idx);
-        } else {
-            set.remove(&word_idx);
-            if set.is_empty() {
-                self.index.remove(&pair);
-            }
+        if !self.blocked.contains(&pair) {
+            self.heap.push(Cand {
+                count: next,
+                left: pair.0,
+                right: pair.1,
+            });
+        }
+        if gained {
+            self.index.entry(pair).or_default().insert(word_idx);
         }
         Ok(())
     }
@@ -308,7 +359,7 @@ impl Bpe {
 
     /// Train with explicit settings.
     pub fn train_with(text: &str, config: &Config<'_>) -> Result<Training, Error> {
-        let text = hidden::apply(text, config.hidden)?;
+        let text = config.security().clean(text)?;
         let specials = validate(config.vocab_size, config.special_tokens)?;
         let base = BYTE_VOCAB + specials.len();
         let transition = resolve_transition(config, base)?;
@@ -320,10 +371,19 @@ impl Bpe {
             vocab.push(special.as_bytes().to_vec());
         }
         let mut storage = stored_bytes(&vocab)?;
+        if storage > MAX_VOCAB_STORAGE {
+            return Err(Error::Model(format!(
+                "token storage exceeds {MAX_VOCAB_STORAGE} bytes"
+            )));
+        }
         let mut merges: Vec<Merge> = Vec::new();
         let mut pretokenizer = Pretokenizer::Subword;
-        let (mut words, mut pairs) =
-            build_state(&text, pretokenizer, &MergeTable::identity(), threads)?;
+        // With no room for merges, skip splitting and counting the corpus.
+        let (mut words, mut pairs) = if vocab.len() >= vocab_size {
+            (Vec::new(), Pairs::new())
+        } else {
+            build_state(&text, pretokenizer, &MergeTable::identity(), threads)?
+        };
 
         let stop = loop {
             if vocab.len() >= vocab_size {
@@ -397,27 +457,23 @@ impl Bpe {
             merges.push(merge);
         };
 
-        let mut byte_ids = [0u32; BYTE_VOCAB];
-        for (byte, slot) in byte_ids.iter_mut().enumerate() {
-            *slot = u32::try_from(byte).map_err(|_| Error::Internal("byte id overflow"))?;
-        }
         let mut special_out = Vec::with_capacity(specials.len());
         for (index, content) in specials.into_iter().enumerate() {
             let id = u32::try_from(BYTE_VOCAB + index)
                 .map_err(|_| Error::Internal("special id did not fit in u32"))?;
             special_out.push(SpecialToken { id, content });
         }
-        let model = Bpe::from_parts(Parts {
-            tokens: vocab.into_iter().map(Some).collect(),
-            byte_ids,
-            specials: special_out,
-            merges,
-            pretokenizer,
-            security: Security {
-                hidden: config.hidden,
-                parse_specials: false,
+        let model = Bpe::from_parts_with_threads(
+            Parts {
+                tokens: vocab.into_iter().map(Some).collect(),
+                byte_ids: IDENTITY_BYTE_IDS,
+                specials: special_out,
+                merges,
+                pretokenizer,
+                security: config.security(),
             },
-        })?;
+            threads,
+        )?;
         Ok(Training { model, stop })
     }
 }
@@ -474,7 +530,7 @@ fn enter_superword(
     threads: usize,
 ) -> Result<(Vec<Word>, Pairs), Error> {
     let table = MergeTable::build(
-        MergeTable::identity().byte_ids,
+        IDENTITY_BYTE_IDS,
         merges.iter().map(|m| (m.left, m.right, m.id)),
     )?;
     build_state(text, Pretokenizer::Superword, &table, threads)
@@ -482,17 +538,31 @@ fn enter_superword(
 
 /// A pair is blocked when its merged token would span more than
 /// [`MAX_SUPERWORD_WORDS`] words.
+///
+/// A word is a maximal run of non-whitespace characters, using Unicode
+/// whitespace (so no-break and ideographic spaces separate words too). The
+/// two halves are joined before decoding, so a character split across them
+/// is still recognized; bytes that are not valid UTF-8 count as word text.
 fn superword_too_long(vocab: &[Vec<u8>], (left, right): (u32, u32)) -> bool {
     let (Some(left), Some(right)) = (vocab.get(left as usize), vocab.get(right as usize)) else {
         return true;
     };
-    let spaces = left
-        .iter()
-        .chain(right.iter())
-        .filter(|byte| byte.is_ascii_whitespace())
-        .count();
-    // N words are separated by N - 1 spaces.
-    spaces + 1 > MAX_SUPERWORD_WORDS
+    let mut joined = Vec::with_capacity(left.len() + right.len());
+    joined.extend_from_slice(left);
+    joined.extend_from_slice(right);
+    let mut words = 0usize;
+    let mut in_word = false;
+    for ch in String::from_utf8_lossy(&joined).chars() {
+        let space = ch.is_whitespace();
+        if !space && !in_word {
+            words += 1;
+            if words > MAX_SUPERWORD_WORDS {
+                return true;
+            }
+        }
+        in_word = !space;
+    }
+    false
 }
 
 fn byte_vocab() -> Vec<Vec<u8>> {
@@ -584,24 +654,9 @@ fn pair_counts(ids: &[u32]) -> Result<HashMap<(u32, u32), u64>, Error> {
     Ok(counts)
 }
 
-fn apply_merge(ids: &[u32], left: u32, right: u32, new_id: u32) -> Vec<u32> {
-    let mut out = Vec::with_capacity(ids.len());
-    let mut index = 0;
-    while index < ids.len() {
-        if index + 1 < ids.len() && ids[index] == left && ids[index + 1] == right {
-            out.push(new_id);
-            index += 2;
-        } else {
-            out.push(ids[index]);
-            index += 1;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{StopReason, Transition};
+    use super::{Pairs, StopReason, Transition, Word, pair_counts};
     use crate::model::{Bpe, Merge};
     use crate::pretokenize::Pretokenizer;
     use tok_core::limits::{MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
@@ -612,14 +667,77 @@ mod tests {
             vocab_size,
             special_tokens: specials,
             transition: Transition::Never,
-            hidden: tok_core::HiddenPolicy::Reject,
             threads: 1,
+            ..super::Config::new(vocab_size, specials)
         };
         Bpe::train_with(text, &config).unwrap().model
     }
 
     fn merge(left: u32, right: u32, id: u32) -> Merge {
         Merge { left, right, id }
+    }
+
+    /// Reference: merge left to right into a new vector.
+    fn apply_merge(ids: &[u32], left: u32, right: u32, new_id: u32) -> Vec<u32> {
+        let mut out = Vec::with_capacity(ids.len());
+        let mut index = 0;
+        while index < ids.len() {
+            if index + 1 < ids.len() && ids[index] == left && ids[index + 1] == right {
+                out.push(new_id);
+                index += 2;
+            } else {
+                out.push(ids[index]);
+                index += 1;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn incremental_retarget_matches_a_full_recount() {
+        let mut state: u64 = 0xD1B5_4A32_D192_ED03;
+        for _ in 0..2000 {
+            let mut ids = Vec::new();
+            for _ in 0..(state % 24) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                ids.push((state % 3) as u32);
+            }
+            let (left, right) = ((state % 2) as u32, ((state >> 8) % 3) as u32);
+            let freq = 1 + state % 5;
+            let mut pairs = Pairs::new();
+            pairs.observe(0, &ids, freq).unwrap();
+            let mut word = Word {
+                ids: ids.clone(),
+                freq,
+            };
+            pairs.retarget(&mut word, 0, merge(left, right, 9)).unwrap();
+
+            let expected_ids = apply_merge(&ids, left, right, 9);
+            assert_eq!(word.ids, expected_ids, "{ids:?} merging ({left}, {right})");
+            let mut expected = Pairs::new();
+            expected.observe(0, &expected_ids, freq).unwrap();
+            assert_eq!(
+                pairs.stats, expected.stats,
+                "{ids:?} merging ({left}, {right})"
+            );
+            for pair in pair_counts(&expected_ids).unwrap().keys() {
+                assert!(pairs.index[pair].contains(&0), "index misses {pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn superword_limit_counts_unicode_spaces_as_word_breaks() {
+        let vocab = vec![
+            "a\u{00A0}b\u{00A0}c".as_bytes().to_vec(),
+            "\u{00A0}d\u{00A0}e".as_bytes().to_vec(),
+            b" a b".to_vec(),
+            b" c d".to_vec(),
+        ];
+        assert!(super::superword_too_long(&vocab, (0, 1)), "five words");
+        assert!(!super::superword_too_long(&vocab, (2, 3)), "four words");
     }
 
     #[test]

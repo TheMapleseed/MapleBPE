@@ -133,7 +133,7 @@ impl Pretokenizer {
     /// Call `emit` with each piece of `text`, in order, without allocating a
     /// slice vector.
     #[inline]
-    pub(crate) fn for_each_piece<'a>(self, text: &'a str, emit: impl FnMut(&'a str)) {
+    pub fn for_each_piece<'a>(self, text: &'a str, emit: impl FnMut(&'a str)) {
         match self {
             Pretokenizer::Cl100k => crate::cl100k::split(text, emit),
             Pretokenizer::Gpt2 => crate::scanners::split_gpt2(text, emit),

@@ -13,6 +13,17 @@ pub(crate) const STACK_LIMIT: usize = 32;
 /// Sentinel rank meaning two adjacent tokens cannot merge.
 const NO_RANK: u32 = u32::MAX;
 
+/// Byte `b` has token id `b`.
+pub(crate) const IDENTITY_BYTE_IDS: [u32; 256] = {
+    let mut ids = [0u32; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        ids[byte] = byte as u32;
+        byte += 1;
+    }
+    ids
+};
+
 /// Fast SplitMix-finalized byte hash sampling 8-byte head, middle, and tail words.
 #[inline]
 pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -69,6 +80,33 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     z ^ (z >> 31)
 }
 
+/// Load 8 bytes starting at `at` as a little-endian word, if they exist.
+#[inline(always)]
+pub(crate) fn load_word(bytes: &[u8], at: usize) -> Option<u64> {
+    let end = at.checked_add(8)?;
+    let chunk: [u8; 8] = bytes.get(at..end)?.try_into().ok()?;
+    Some(u64::from_le_bytes(chunk))
+}
+
+/// Byte-slice equality that stays inline for the short pieces this crate
+/// compares, avoiding a `memcmp` call per candidate.
+#[inline(always)]
+pub(crate) fn short_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while let (Some(x), Some(y)) = (load_word(a, i), load_word(b, i)) {
+        if x != y {
+            return false;
+        }
+        i += 8;
+    }
+    let tail_a = a.get(i..).unwrap_or(&[]);
+    let tail_b = b.get(i..).unwrap_or(&[]);
+    tail_a.iter().zip(tail_b).all(|(x, y)| x == y)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExactSlot {
     /// `0` marks an empty bucket; occupied buckets store `((hash >> 32) as u32) | 1`.
@@ -113,7 +151,11 @@ impl ExactVocab {
             if slot.tag == tag && slot.len == len {
                 let start = slot.offset as usize;
                 let end = start + bytes.len();
-                if &self.arena[start..end] == bytes {
+                if self
+                    .arena
+                    .get(start..end)
+                    .is_some_and(|stored| short_eq(stored, bytes))
+                {
                     return Some(slot.id);
                 }
             }
@@ -124,14 +166,14 @@ impl ExactVocab {
 
 /// Priority (`rank`, smaller merges first) and resulting token `id` of a pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PairVal {
-    pub(crate) rank: u32,
-    pub(crate) id: u32,
+struct PairVal {
+    rank: u32,
+    id: u32,
 }
 
 /// Fast SplitMix64 integer hasher for packed `(left, right)` `u64` keys.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct U64Hasher(u64);
+struct U64Hasher(u64);
 
 impl Hasher for U64Hasher {
     #[inline]
@@ -159,7 +201,7 @@ impl Hasher for U64Hasher {
 
 /// Stateless builder for [`U64Hasher`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct U64BuildHasher;
+struct U64BuildHasher;
 
 impl BuildHasher for U64BuildHasher {
     type Hasher = U64Hasher;
@@ -203,18 +245,14 @@ pub(crate) struct MergeTable {
     two_byte: Option<Box<[PairVal; 65_536]>>,
     /// Verified single-token fast path for `3..=STACK_LIMIT` byte pieces.
     exact: ExactVocab,
-    pub(crate) pairs: HashMap<u64, PairVal, U64BuildHasher>,
+    pairs: HashMap<u64, PairVal, U64BuildHasher>,
 }
 
 impl MergeTable {
     /// Byte `b` has id `b`, and there are no merges.
     pub(crate) fn identity() -> Self {
-        let mut byte_ids = [0u32; 256];
-        for (byte, slot) in byte_ids.iter_mut().enumerate() {
-            *slot = byte as u32;
-        }
         Self {
-            byte_ids,
+            byte_ids: IDENTITY_BYTE_IDS,
             two_byte: None,
             exact: ExactVocab::default(),
             pairs: HashMap::with_hasher(U64BuildHasher),
@@ -254,7 +292,7 @@ impl MergeTable {
             let mut table: Box<[PairVal; 65_536]> = vec![empty; 65_536]
                 .into_boxed_slice()
                 .try_into()
-                .unwrap_or_else(|_| Box::new([empty; 65_536]));
+                .map_err(|_| Error::Internal("two-byte table has the wrong length"))?;
             for b0 in 0..256usize {
                 let id0 = byte_ids[b0];
                 let row = b0 << 8;
@@ -278,7 +316,14 @@ impl MergeTable {
     /// Populate the verified single-token lookup table for `3..=STACK_LIMIT`
     /// merged tokens. Only tokens whose byte sequence genuinely merges back to
     /// `[id]` under priority order are inserted.
-    pub(crate) fn populate_exact(&mut self, merged_ids: &[u32], tokens: &[Option<Vec<u8>>]) {
+    ///
+    /// Verification runs on up to `threads` workers (`0` uses every core).
+    pub(crate) fn populate_exact(
+        &mut self,
+        merged_ids: &[u32],
+        tokens: &[Option<Vec<u8>>],
+        threads: usize,
+    ) {
         let candidates: Vec<(u32, &[u8])> = merged_ids
             .iter()
             .filter_map(|&id| {
@@ -295,7 +340,7 @@ impl MergeTable {
         let keep: Vec<bool> = if candidates.len() >= 2048 {
             parallel::map_with_init(
                 &candidates,
-                0,
+                threads,
                 || Vec::with_capacity(STACK_LIMIT),
                 |buf, &(id, bytes)| {
                     buf.clear();
@@ -384,7 +429,7 @@ impl MergeTable {
     }
 
     #[inline]
-    pub(crate) fn lookup(&self, left: u32, right: u32) -> Option<PairVal> {
+    fn lookup(&self, left: u32, right: u32) -> Option<PairVal> {
         self.pairs.get(&pack_pair(left, right)).copied()
     }
 
@@ -431,20 +476,28 @@ impl MergeTable {
         }
     }
 
-    /// Encode a `3..=STACK_LIMIT` piece whose [`exact_get`](Self::exact_get)
-    /// check already missed, skipping redundant length/exact checks.
+    /// Encode a `3..=STACK_LIMIT` piece on the stack, without consulting the
+    /// exact-token table (callers that already missed it skip a second probe).
+    ///
+    /// Pieces outside that range are routed to the general encoder instead,
+    /// so any length is safe.
     #[inline]
-    pub(crate) fn encode_short_miss(&self, bytes: &[u8], out: &mut Vec<u32>) {
-        self.encode_short(bytes, out);
-    }
-
-    #[inline]
-    fn encode_short(&self, bytes: &[u8], out: &mut Vec<u32>) {
+    pub(crate) fn encode_short(&self, bytes: &[u8], out: &mut Vec<u32>) {
         #[derive(Clone, Copy)]
         struct Slot {
             token: u32,
             rank: u32,
             merged: u32,
+        }
+
+        if bytes.len() > STACK_LIMIT {
+            self.encode_long(bytes, &mut Scratch::default(), out);
+            return;
+        }
+        if bytes.len() < 3 {
+            // Lengths 0..=2 never reach `encode_short` from `encode_into`.
+            self.encode_into(bytes, &mut Scratch::default(), out);
+            return;
         }
 
         let Some(two) = &self.two_byte else {
@@ -668,7 +721,7 @@ mod tests {
         tokens.push(Some(b"bc".to_vec()));
         tokens.push(Some(b"abc".to_vec()));
         tokens.push(Some(b"abd".to_vec()));
-        table.populate_exact(&[256, 257, 258, 259], &tokens);
+        table.populate_exact(&[256, 257, 258, 259], &tokens, 0);
         assert_eq!(table.encode(b"abc"), vec![256, 99]);
         assert_eq!(table.encode(b"abd"), vec![259]);
     }

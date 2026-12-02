@@ -20,8 +20,9 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use tok_core::limits::MAX_VOCAB_SIZE;
-use tok_core::special::{Segment, split_specials, validate_contents};
+use tok_core::error::preview;
+use tok_core::limits::{MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE};
+use tok_core::special::{CleanSegment, clean_segments, validate_contents};
 use tok_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer, hidden, parallel};
 
 /// Corpus bytes per counting shard, as in the BPE trainer.
@@ -41,12 +42,16 @@ pub struct Config<'a> {
     pub unk: Option<&'a str>,
     /// How hidden or invisible characters in the corpus are handled.
     pub hidden: HiddenPolicy,
+    /// Whether space lookalikes are folded to U+0020 in the corpus and in
+    /// every input the trained model encodes (see [`tok_core::spaces`]).
+    pub fold_spaces: bool,
     /// Worker threads for counting. `0` picks automatically.
     pub threads: usize,
 }
 
 impl<'a> Config<'a> {
-    /// Settings with the default `<unk>` token, rejecting hidden characters.
+    /// Settings with the default `<unk>` token, rejecting hidden characters,
+    /// without space folding.
     #[must_use]
     pub const fn new(vocab_size: usize, special_tokens: &'a [&'a str]) -> Self {
         Self {
@@ -54,7 +59,18 @@ impl<'a> Config<'a> {
             special_tokens,
             unk: Some(DEFAULT_UNK),
             hidden: HiddenPolicy::Reject,
+            fold_spaces: false,
             threads: 0,
+        }
+    }
+
+    /// The security settings recorded in the trained model.
+    #[must_use]
+    pub const fn security(&self) -> Security {
+        Security {
+            hidden: self.hidden,
+            parse_specials: false,
+            fold_spaces: self.fold_spaces,
         }
     }
 }
@@ -89,7 +105,10 @@ impl CharTokenizer {
     ///
     /// Ids must be unique and below [`MAX_VOCAB_SIZE`]. Characters must be
     /// distinct and not hidden. Special and unknown token texts must be
-    /// distinct and pass the special-token checks.
+    /// distinct and pass the special-token checks (non-empty, at most
+    /// [`MAX_TOKEN_BYTES`](tok_core::limits::MAX_TOKEN_BYTES), no hidden
+    /// characters), and all token bytes together must fit
+    /// [`MAX_VOCAB_STORAGE`].
     pub fn from_parts(parts: Parts) -> Result<Self, Error> {
         let Parts {
             chars,
@@ -100,23 +119,20 @@ impl CharTokenizer {
 
         let contents: Vec<&str> = specials.iter().map(|s| s.content.as_str()).collect();
         validate_contents(&contents)?;
-        let mut all_texts: HashSet<&str> = contents.iter().copied().collect();
         if let Some(unk) = &unk {
-            if unk.content.is_empty() || hidden::apply(&unk.content, HiddenPolicy::Reject).is_err()
-            {
-                return Err(Error::Model(
-                    "unknown token text must be non-empty and free of hidden characters".to_owned(),
-                ));
-            }
-            if !all_texts.insert(unk.content.as_str()) {
-                return Err(Error::Model(format!(
-                    "unknown token text {:?} is also a special token",
-                    unk.content
-                )));
-            }
+            validate_unk(&unk.content, &contents)?;
         }
-        if all_texts.len() != contents.len() + usize::from(unk.is_some()) {
-            return Err(Error::Model("duplicate special token text".to_owned()));
+        let storage = contents
+            .iter()
+            .map(|content| content.len())
+            .chain(unk.iter().map(|unk| unk.content.len()))
+            .chain(chars.iter().map(|&(_, ch)| ch.len_utf8()))
+            .try_fold(0usize, usize::checked_add)
+            .ok_or(Error::CountOverflow)?;
+        if storage > MAX_VOCAB_STORAGE {
+            return Err(Error::Model(format!(
+                "token storage exceeds {MAX_VOCAB_STORAGE} bytes"
+            )));
         }
 
         let mut ids = HashSet::new();
@@ -178,7 +194,6 @@ impl CharTokenizer {
     /// depend on the thread count. Characters are ranked by count (highest
     /// first), then by code point, and the top ones fill the vocabulary.
     pub fn train(text: &str, config: &Config<'_>) -> Result<Self, Error> {
-        let text = hidden::apply(text, config.hidden)?;
         if config.vocab_size > MAX_VOCAB_SIZE {
             return Err(Error::VocabTooLarge {
                 maximum: MAX_VOCAB_SIZE,
@@ -186,6 +201,10 @@ impl CharTokenizer {
             });
         }
         let specials = validate_contents(config.special_tokens)?;
+        if let Some(unk) = config.unk {
+            validate_unk(unk, config.special_tokens)?;
+        }
+        let text = config.security().clean(text)?;
         let unk_text = config.unk.map(str::to_owned);
         let reserved = specials.len() + usize::from(unk_text.is_some());
         if config.vocab_size < reserved {
@@ -235,10 +254,7 @@ impl CharTokenizer {
             chars: chars_out,
             specials: special_out,
             unk,
-            security: Security {
-                hidden: config.hidden,
-                parse_specials: false,
-            },
+            security: config.security(),
         })
     }
 
@@ -286,6 +302,65 @@ impl CharTokenizer {
         self.security
     }
 
+    /// This tokenizer with `security` in place of the settings it was built
+    /// or loaded with.
+    ///
+    /// Use this to enforce your own policy on a model from an untrusted
+    /// source, whose file may relax the defaults.
+    #[must_use]
+    pub fn with_security(mut self, security: Security) -> Self {
+        self.security = security;
+        self
+    }
+
+    /// Encode a single document across up to `threads` Rayon workers (`0`
+    /// uses every core), returning the exact same ids as [`Tokenizer::encode`].
+    ///
+    /// Characters are encoded independently, so large texts are split at any
+    /// character boundary. Short inputs are encoded on the calling thread.
+    pub fn encode_parallel(&self, text: &str, threads: usize) -> Result<Vec<u32>, Error> {
+        let segments = clean_segments(text, self.security, &self.specials)?;
+        let text_len: usize = segments
+            .iter()
+            .map(|segment| match segment {
+                CleanSegment::Text(piece) => piece.len(),
+                CleanSegment::Special(_) => 0,
+            })
+            .sum();
+        let workers = parallel::worker_count(threads, text_len);
+        let mut shards: Vec<Result<&str, u32>> = Vec::new();
+        for segment in &segments {
+            match segment {
+                CleanSegment::Text(piece) => shards.extend(
+                    parallel::shard_at_chars(piece, workers.saturating_mul(4))
+                        .into_iter()
+                        .map(Ok),
+                ),
+                CleanSegment::Special(id) => shards.push(Err(*id)),
+            }
+        }
+        let encode = |shard: &Result<&str, u32>| -> Result<Vec<u32>, Error> {
+            match *shard {
+                Ok(piece) => {
+                    let mut ids = Vec::with_capacity(piece.len());
+                    self.encode_chars(piece, &mut ids)?;
+                    Ok(ids)
+                }
+                Err(id) => Ok(vec![id]),
+            }
+        };
+        let parts = if workers <= 1 || shards.len() <= 1 {
+            shards.iter().map(encode).collect::<Vec<_>>()
+        } else {
+            parallel::map(&shards, threads, encode)
+        };
+        let mut out = Vec::with_capacity(text_len);
+        for part in parts {
+            out.extend_from_slice(&part?);
+        }
+        Ok(out)
+    }
+
     /// Every defined token as `(id, bytes)`, in id order.
     pub fn tokens(&self) -> impl Iterator<Item = (u32, &[u8])> {
         self.tokens.iter().enumerate().filter_map(|(id, token)| {
@@ -302,17 +377,16 @@ impl CharTokenizer {
     }
 
     fn encode_impl(&self, text: &str, parse_specials: bool) -> Result<Vec<u32>, Error> {
-        let text = hidden::apply(text, self.security.hidden)?;
         let mut ids = Vec::with_capacity(text.len());
-        if parse_specials && !self.specials.is_empty() {
-            for segment in split_specials(&text, &self.specials) {
-                match segment {
-                    Segment::Text(piece) => self.encode_chars(piece, &mut ids)?,
-                    Segment::Special(id) => ids.push(id),
-                }
+        let security = Security {
+            parse_specials,
+            ..self.security
+        };
+        for segment in clean_segments(text, security, &self.specials)? {
+            match segment {
+                CleanSegment::Text(piece) => self.encode_chars(&piece, &mut ids)?,
+                CleanSegment::Special(id) => ids.push(id),
             }
-        } else {
-            self.encode_chars(&text, &mut ids)?;
         }
         Ok(ids)
     }
@@ -342,10 +416,14 @@ impl Tokenizer for CharTokenizer {
     }
 
     fn decode(&self, ids: &[u32]) -> Result<Vec<u8>, Error> {
-        let mut out = Vec::new();
+        let mut size = 0usize;
         for &id in ids {
             let token = self.token_bytes(id).ok_or(Error::UnknownToken(id))?;
-            out.extend_from_slice(token);
+            size = size.checked_add(token.len()).ok_or(Error::CountOverflow)?;
+        }
+        let mut out = Vec::with_capacity(size);
+        for &id in ids {
+            out.extend_from_slice(self.token_bytes(id).ok_or(Error::UnknownToken(id))?);
         }
         Ok(out)
     }
@@ -359,6 +437,19 @@ impl Tokenizer for CharTokenizer {
             .get(id as usize)
             .and_then(|token| token.as_deref())
     }
+}
+
+/// Check the unknown token's text like a special token, and require it to
+/// differ from every special.
+fn validate_unk(unk: &str, specials: &[&str]) -> Result<(), Error> {
+    validate_contents(&[unk])?;
+    if specials.contains(&unk) {
+        return Err(Error::Model(format!(
+            "unknown token text {} is also a special token",
+            preview(unk)
+        )));
+    }
+    Ok(())
 }
 
 /// Count characters across shards. Summing is order-independent, and the
@@ -548,5 +639,120 @@ mod tests {
         )
         .unwrap();
         assert_eq!(one, many);
+    }
+
+    #[test]
+    fn unknown_token_text_is_checked_like_a_special() {
+        for bad in [
+            "",
+            "<\u{200B}unk>",
+            &"u".repeat(tok_core::limits::MAX_TOKEN_BYTES + 1),
+        ] {
+            let config = Config {
+                unk: Some(bad),
+                ..Config::new(10, &[])
+            };
+            assert!(CharTokenizer::train("abc", &config).is_err(), "{bad:?}");
+            let parts = Parts {
+                chars: vec![(1, 'a')],
+                specials: vec![],
+                unk: Some(SpecialToken {
+                    id: 0,
+                    content: bad.to_owned(),
+                }),
+                security: Security::default(),
+            };
+            assert!(CharTokenizer::from_parts(parts).is_err(), "{bad:?}");
+        }
+        let colliding = Config {
+            unk: Some("<s>"),
+            ..Config::new(10, &["<s>"])
+        };
+        assert!(CharTokenizer::train("abc", &colliding).is_err());
+    }
+
+    #[test]
+    fn stripping_never_forms_a_special_token() {
+        let mut model = train("ab <s>", 20, &["<s>"]);
+        model = model.with_security(Security {
+            hidden: HiddenPolicy::Strip,
+            parse_specials: true,
+            ..Security::default()
+        });
+        assert_eq!(model.encode("<s>").unwrap(), vec![0]);
+        let smuggled = model.encode("<\u{200B}s>").unwrap();
+        assert!(!smuggled.contains(&0), "{smuggled:?}");
+        assert_eq!(model.decode_to_string(&smuggled).unwrap(), "<s>");
+    }
+
+    #[test]
+    fn space_folding_keeps_lookalikes_out_of_the_vocabulary() {
+        let config = Config {
+            fold_spaces: true,
+            ..Config::new(20, &[])
+        };
+        let model = CharTokenizer::train("a\u{A0}b\u{3000}c d", &config).unwrap();
+        assert!(model.security().fold_spaces);
+        assert!(
+            model
+                .tokens()
+                .all(|(_, bytes)| bytes != "\u{A0}".as_bytes() && bytes != "\u{3000}".as_bytes())
+        );
+        assert_eq!(
+            model.encode("a\u{2009}b").unwrap(),
+            model.encode("a b").unwrap()
+        );
+    }
+
+    #[test]
+    fn with_security_overrides_the_trained_policy() {
+        let config = Config {
+            hidden: HiddenPolicy::Allow,
+            ..Config::new(20, &[])
+        };
+        let relaxed = CharTokenizer::train("ab", &config).unwrap();
+        assert!(relaxed.encode("a\u{200B}").is_ok());
+        let enforced = relaxed.with_security(Security::default());
+        assert!(matches!(
+            enforced.encode("a\u{200B}"),
+            Err(Error::HiddenCharacter { .. })
+        ));
+    }
+
+    #[test]
+    fn parallel_encoding_matches_sequential_encoding() {
+        let text = "héllo wörld <s> 你好 🙂\u{A0}z\u{3000}\n".repeat(20_000);
+        let trained = train(&text[..4000], 40, &["<s>"]);
+        for parse_specials in [false, true] {
+            for hidden in [HiddenPolicy::Reject, HiddenPolicy::Strip] {
+                for fold_spaces in [false, true] {
+                    let model = trained.clone().with_security(Security {
+                        hidden,
+                        parse_specials,
+                        fold_spaces,
+                    });
+                    let expected = model.encode(&text).unwrap();
+                    for threads in [0, 1, 3, 8] {
+                        assert_eq!(
+                            model.encode_parallel(&text, threads).unwrap(),
+                            expected,
+                            "specials={parse_specials} {hidden:?} fold={fold_spaces} \
+                             threads={threads}"
+                        );
+                    }
+                }
+            }
+        }
+        let strict = CharTokenizer::train(
+            "abc",
+            &Config {
+                unk: None,
+                ..Config::new(10, &[])
+            },
+        )
+        .unwrap();
+        let mut unseen = "abc".repeat(100_000);
+        unseen.push('z');
+        assert!(strict.encode_parallel(&unseen, 0).is_err());
     }
 }

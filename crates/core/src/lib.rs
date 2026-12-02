@@ -6,6 +6,8 @@
 //! * [`SpecialToken`] and [`split_specials`] handle special tokens such as
 //!   `<|endoftext|>`.
 //! * [`parallel`] provides deterministic multithreaded map and sharding helpers.
+//! * [`unicode`] provides Unicode property tables shared by the scanners and
+//!   the hidden-character policy.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -15,12 +17,16 @@ pub mod hidden;
 pub mod limits;
 pub mod parallel;
 pub mod security;
+pub mod spaces;
 pub mod special;
+pub mod unicode;
 
 pub use error::Error;
 pub use hidden::HiddenPolicy;
 pub use security::Security;
-pub use special::{Segment, SpecialToken, split_specials, validate_contents};
+pub use special::{
+    CleanSegment, Segment, SpecialToken, clean_segments, split_specials, validate_contents,
+};
 
 /// A tokenizer: text to token ids and back.
 ///

@@ -12,11 +12,13 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use tok_bpe::{Bpe, Merge, Parts, Pretokenizer};
+use tok_bpe::{Bpe, Merge, Parts, Pretokenizer, Tokenizer};
+use tok_core::error::preview;
 use tok_core::limits::{BYTE_VOCAB, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
-use tok_core::{Error, Security, SpecialToken};
+use tok_core::{Error, Security, SpecialToken, parallel};
 
 use crate::base64;
+use crate::tokens::place;
 
 /// Read a tiktoken vocabulary.
 ///
@@ -81,22 +83,25 @@ pub fn import(
 
     // Recover merges. Each multi-byte token is split the way tiktoken itself
     // would split it while only ranks below the token's own rank are allowed.
-    let mut merges = Vec::new();
-    for (rank, bytes) in &entries {
-        if bytes.len() < 2 {
-            continue;
-        }
-        let (left, right) = recover_split(bytes, *rank, &by_bytes).ok_or_else(|| {
-            Error::Model(format!(
-                "token {rank} cannot be split into two lower-ranked tokens"
-            ))
-        })?;
-        merges.push(Merge {
-            left,
-            right,
-            id: *rank,
-        });
-    }
+    // Tokens are independent, so recovery runs on every core.
+    let multi_byte: Vec<&(u32, Vec<u8>)> = entries
+        .iter()
+        .filter(|(_, bytes)| bytes.len() >= 2)
+        .collect();
+    let recovered = parallel::map(&multi_byte, 0, |&&(rank, ref bytes)| {
+        recover_split(bytes, rank, &by_bytes)
+            .map(|(left, right)| Merge {
+                left,
+                right,
+                id: rank,
+            })
+            .ok_or_else(|| {
+                Error::Model(format!(
+                    "token {rank} cannot be split into two lower-ranked tokens"
+                ))
+            })
+    });
+    let merges = recovered.into_iter().collect::<Result<Vec<_>, _>>()?;
 
     // Base tokens are the bytes and specials. Merged bytes are derived.
     let mut base: Vec<Option<Vec<u8>>> = vec![None; 256];
@@ -106,8 +111,8 @@ pub fn import(
     for special in &specials {
         if by_bytes.contains_key(special.content.as_bytes()) || ranks.contains(&special.id) {
             return Err(Error::Model(format!(
-                "special token {:?} collides with the vocabulary",
-                special.content
+                "special token {} collides with the vocabulary",
+                preview(&special.content)
             )));
         }
         place(&mut base, special.id, special.content.as_bytes().to_vec())?;
@@ -123,23 +128,43 @@ pub fn import(
     })?;
 
     // Every token must encode to its own rank, or the merges do not match.
-    for (rank, bytes) in &entries {
-        if model.encode_piece(bytes) != [*rank] {
-            return Err(Error::Unsupported(format!(
-                "token {rank} does not re-encode to its rank from the recovered merges"
-            )));
-        }
-    }
+    check_reencodes(&model, &entries)?;
     Ok(model)
+}
+
+/// Require every `(rank, bytes)` entry to encode to exactly `[rank]`.
+fn check_reencodes(model: &Bpe, entries: &[(u32, Vec<u8>)]) -> Result<(), Error> {
+    let failures = parallel::map(entries, 0, |(rank, bytes)| {
+        (model.encode_piece(bytes) != [*rank]).then_some(*rank)
+    });
+    match failures.into_iter().flatten().next() {
+        Some(rank) => Err(Error::Unsupported(format!(
+            "token {rank} does not re-encode to its rank from the recovered merges"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Write `model` as a tiktoken vocabulary.
 ///
-/// Refused unless ranks can reproduce the model: each merge must produce a
-/// token ranked above both of its parts, and merges must be in rank order.
+/// Refused unless the file reproduces the model exactly: each merge must
+/// produce a token ranked above both of its parts, merges must be in rank
+/// order, no two tokens may share bytes, and reading the file back must
+/// recover exactly this model's merges with every token encoding to its own
+/// rank. A model whose merges tiktoken would apply differently (for example
+/// one where `ab` + `c` is ranked before `a` + `bc` but only the latter is a
+/// merge) is refused rather than written. A model that folds space
+/// lookalikes is refused too, since tiktoken has no normalization step.
+///
 /// Special tokens are not written, because tiktoken files do not hold them.
 /// The pretokenizer is not written either. Record it separately.
 pub fn export(model: &Bpe) -> Result<String, Error> {
+    if model.security().fold_spaces {
+        return Err(Error::Unsupported(
+            "the model folds space lookalikes, which tiktoken cannot do; it would encode differently"
+                .to_owned(),
+        ));
+    }
     let specials: HashSet<u32> = model.special_tokens().iter().map(|s| s.id).collect();
     let mut previous = None;
     for merge in model.merges() {
@@ -162,11 +187,33 @@ pub fn export(model: &Bpe) -> Result<String, Error> {
         previous = Some(merge.id);
     }
 
-    let mut out = String::new();
-    for (id, bytes) in model.tokens() {
-        if specials.contains(&id) {
-            continue;
+    let entries: Vec<(u32, Vec<u8>)> = model
+        .tokens()
+        .filter(|(id, _)| !specials.contains(id))
+        .map(|(id, bytes)| (id, bytes.to_vec()))
+        .collect();
+    let mut by_bytes: HashMap<&[u8], u32> = HashMap::with_capacity(entries.len());
+    for (id, bytes) in &entries {
+        if let Some(other) = by_bytes.insert(bytes.as_slice(), *id) {
+            return Err(Error::Unsupported(format!(
+                "tokens {other} and {id} have the same bytes, which a tiktoken file cannot express"
+            )));
         }
+    }
+    let mismatches = parallel::map(model.merges(), 0, |merge| {
+        let bytes = model.token_bytes(merge.id)?;
+        let recovered = recover_split(bytes, merge.id, &by_bytes);
+        (recovered != Some((merge.left, merge.right))).then_some(merge.id)
+    });
+    if let Some(id) = mismatches.into_iter().flatten().next() {
+        return Err(Error::Unsupported(format!(
+            "tiktoken would not build token {id} from the same pair; the file would encode differently"
+        )));
+    }
+    check_reencodes(model, &entries)?;
+
+    let mut out = String::new();
+    for (id, bytes) in &entries {
         let _ = writeln!(out, "{} {id}", base64::encode(bytes));
     }
     Ok(out)
@@ -182,25 +229,42 @@ const MAX_RECOVERED_TOKEN_BYTES: usize = 256;
 /// This follows tiktoken's encoder: starting from single bytes, repeatedly
 /// join the adjacent pair whose concatenation has the lowest rank, considering
 /// only ranks below `rank`. If exactly two pieces remain, they are the parts.
+///
+/// The rank of every adjacent pair is cached and only the two pairs next to a
+/// join are looked up again, so a token of length `L` costs `O(L)` hash
+/// lookups and `O(L^2)` integer comparisons.
 fn recover_split(bytes: &[u8], rank: u32, by_bytes: &HashMap<&[u8], u32>) -> Option<(u32, u32)> {
-    if bytes.len() > MAX_RECOVERED_TOKEN_BYTES {
+    if bytes.len() < 2 || bytes.len() > MAX_RECOVERED_TOKEN_BYTES {
         return None;
     }
     // `cuts` holds the start offset of every piece, then the end offset.
     let mut cuts: Vec<usize> = (0..=bytes.len()).collect();
-    loop {
-        let mut lowest: Option<(u32, usize)> = None;
-        for i in 0..cuts.len() - 2 {
-            let joined = &bytes[cuts[i]..cuts[i + 2]];
-            if let Some(&joined_rank) = by_bytes.get(joined)
-                && joined_rank < rank
-                && lowest.is_none_or(|(best, _)| joined_rank < best)
-            {
-                lowest = Some((joined_rank, i));
-            }
+    // Rank of joining pieces `i` and `i + 1`, or `u32::MAX` when not allowed.
+    let pair_rank = |cuts: &[usize], i: usize| -> u32 {
+        match (cuts.get(i), cuts.get(i + 2)) {
+            (Some(&start), Some(&end)) => bytes
+                .get(start..end)
+                .and_then(|joined| by_bytes.get(joined))
+                .copied()
+                .filter(|&joined| joined < rank)
+                .unwrap_or(u32::MAX),
+            _ => u32::MAX,
         }
-        let Some((_, i)) = lowest else { break };
+    };
+    let mut pair_ranks: Vec<u32> = (0..cuts.len() - 2).map(|i| pair_rank(&cuts, i)).collect();
+    // `min_by_key` keeps the first of equal minimums, like tiktoken.
+    while let Some((i, &lowest)) = pair_ranks.iter().enumerate().min_by_key(|&(_, &r)| r) {
+        if lowest == u32::MAX {
+            break;
+        }
         cuts.remove(i + 1);
+        pair_ranks.remove(i);
+        if i > 0 {
+            pair_ranks[i - 1] = pair_rank(&cuts, i - 1);
+        }
+        if i < pair_ranks.len() {
+            pair_ranks[i] = pair_rank(&cuts, i);
+        }
     }
     if cuts.len() != 3 {
         return None;
@@ -208,21 +272,6 @@ fn recover_split(bytes: &[u8], rank: u32, by_bytes: &HashMap<&[u8], u32>) -> Opt
     let left = *by_bytes.get(&bytes[cuts[0]..cuts[1]])?;
     let right = *by_bytes.get(&bytes[cuts[1]..cuts[2]])?;
     Some((left, right))
-}
-
-fn place(base: &mut Vec<Option<Vec<u8>>>, id: u32, bytes: Vec<u8>) -> Result<(), Error> {
-    if id as usize >= MAX_VOCAB_SIZE {
-        return Err(Error::Model(format!("token id {id} is above the maximum")));
-    }
-    let slot = id as usize;
-    if base.len() <= slot {
-        base.resize(slot + 1, None);
-    }
-    if base[slot].is_some() {
-        return Err(Error::Model(format!("token id {id} is used twice")));
-    }
-    base[slot] = Some(bytes);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -264,10 +313,68 @@ mod tests {
     }
 
     #[test]
-    fn recovery_refuses_overlong_tokens() {
+    fn recovery_refuses_overlong_and_empty_tokens() {
         let by_bytes: HashMap<&[u8], u32> = HashMap::new();
         let long = vec![b'a'; MAX_RECOVERED_TOKEN_BYTES + 1];
         assert_eq!(recover_split(&long, u32::MAX, &by_bytes), None);
+        assert_eq!(recover_split(b"", u32::MAX, &by_bytes), None);
+        assert_eq!(recover_split(b"a", u32::MAX, &by_bytes), None);
+    }
+
+    #[test]
+    fn recovery_handles_long_chains_left_to_right() {
+        // "a"=0, "aa"=1, "aaaa"=2, ... : each doubling is the next rank.
+        let storage: Vec<Vec<u8>> = (0..8).map(|power| vec![b'a'; 1 << power]).collect();
+        let by_bytes: HashMap<&[u8], u32> = storage
+            .iter()
+            .enumerate()
+            .map(|(rank, bytes)| (bytes.as_slice(), rank as u32))
+            .collect();
+        assert_eq!(recover_split(&storage[7], 7, &by_bytes), Some((6, 6)));
+        assert_eq!(recover_split(&storage[3], 3, &by_bytes), Some((2, 2)));
+    }
+
+    #[test]
+    fn export_refuses_models_tiktoken_would_encode_differently() {
+        use tok_bpe::{Merge, Parts};
+        use tok_core::Security;
+        let base: Vec<Option<Vec<u8>>> = (0..=255u8).map(|b| Some(vec![b])).collect();
+        let mut byte_ids = [0u32; 256];
+        for (b, slot) in byte_ids.iter_mut().enumerate() {
+            *slot = b as u32;
+        }
+        // "ab"=256, "bc"=257, "abc"=258 built from a + bc. tiktoken would join
+        // "ab" first and then "ab"+"c" into 258, but this model never does.
+        let merges = vec![
+            Merge {
+                left: 97,
+                right: 98,
+                id: 256,
+            },
+            Merge {
+                left: 98,
+                right: 99,
+                id: 257,
+            },
+            Merge {
+                left: 97,
+                right: 257,
+                id: 258,
+            },
+        ];
+        let tokens = Bpe::derive_tokens(base, &merges).unwrap();
+        let model = Bpe::from_parts(Parts {
+            tokens,
+            byte_ids,
+            specials: vec![],
+            merges,
+            pretokenizer: Pretokenizer::Subword,
+            security: Security::default(),
+        })
+        .unwrap();
+        assert_eq!(model.encode_piece(b"abc"), vec![256, 99]);
+        let message = export(&model).unwrap_err().to_string();
+        assert!(message.contains("258"), "{message}");
     }
 
     #[test]

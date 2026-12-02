@@ -5,7 +5,7 @@
 //! ```kdl
 //! bpe version=3 {
 //!     pretokenizer "subword"
-//!     security hidden="reject" parse-specials=0
+//!     security hidden="reject" parse-specials=0  // fold-spaces=1 when enabled
 //!     byte-ids { byte value=0 id=0 }        // only when not the identity
 //!     specials { special "<|endoftext|>" id=256 }
 //!     merges { merge left=97 right=98 id=257 }
@@ -32,11 +32,13 @@
 
 use tok_bpe::{Bpe, Merge, Parts as BpeParts, Pretokenizer};
 use tok_char::{CharTokenizer, Parts as CharParts};
+use tok_core::error::preview;
 use tok_core::limits::{BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_VOCAB_SIZE};
 use tok_core::{Error, HiddenPolicy, Security, SpecialToken};
 
 use crate::Loaded;
 use crate::kdl::{Node, Value, Writer, parse_document, quoted};
+use crate::tokens::place;
 
 /// Format version written for BPE models.
 pub const BPE_VERSION: u32 = 3;
@@ -53,11 +55,7 @@ pub fn bpe_to_kdl(model: &Bpe) -> String {
         "pretokenizer {}",
         quoted(model.pretokenizer().name())
     ));
-    write_security(
-        &mut w,
-        model.security().hidden,
-        model.security().parse_specials,
-    );
+    write_security(&mut w, model.security());
 
     let byte_ids = model.byte_ids();
     let identity = byte_ids
@@ -100,8 +98,7 @@ pub fn char_to_kdl(model: &CharTokenizer) -> String {
     let mut w = Writer::new();
     w.comment("Character-level model");
     w.open(&format!("char-model version={CHAR_VERSION}"));
-    let security = model.security();
-    write_security(&mut w, security.hidden, security.parse_specials);
+    write_security(&mut w, model.security());
     if let (Some(id), Some(text)) = (model.unk_id(), model.unk_text()) {
         w.line(&format!("unk id={id} {}", quoted(text)));
     }
@@ -153,16 +150,24 @@ pub fn char_from_kdl(text: &str) -> Result<CharTokenizer, Error> {
     }
 }
 
-fn write_security(w: &mut Writer, hidden: HiddenPolicy, parse_specials: bool) {
+/// `fold-spaces=1` is written only when folding is on, so files of models
+/// without it are unchanged, and readers that predate it refuse the property
+/// rather than silently encoding differently.
+fn write_security(w: &mut Writer, security: Security) {
+    let fold = if security.fold_spaces {
+        " fold-spaces=1"
+    } else {
+        ""
+    };
     w.line(&format!(
-        "security hidden={} parse-specials={}",
-        quoted(hidden.name()),
-        u8::from(parse_specials)
+        "security hidden={} parse-specials={}{fold}",
+        quoted(security.hidden.name()),
+        u8::from(security.parse_specials)
     ));
 }
 
 fn compile_bpe(root: &Node) -> Result<Bpe, Error> {
-    expect_bare_root(root, "bpe")?;
+    reject_root_args(root)?;
     only_props(root, &["version"])?;
     let version = prop_u32(root, "version")?;
     match version {
@@ -213,17 +218,8 @@ fn compile_bpe(root: &Node) -> Result<Bpe, Error> {
         None => identity_byte_ids(),
     };
 
-    let mut specials = Vec::with_capacity(specials_node.children.len());
-    for child in &specials_node.children {
-        specials.push(parse_special(child)?);
-    }
-    if specials.len() > MAX_SPECIAL_TOKENS {
-        return Err(Error::Model(format!(
-            "{} special tokens; the maximum is {MAX_SPECIAL_TOKENS}",
-            specials.len()
-        )));
-    }
-
+    let specials = parse_specials(specials_node)?;
+    check_count(merges_node, MAX_VOCAB_SIZE, "merges")?;
     let mut merges = Vec::with_capacity(merges_node.children.len());
     for child in &merges_node.children {
         merges.push(parse_merge(child)?);
@@ -232,17 +228,6 @@ fn compile_bpe(root: &Node) -> Result<Bpe, Error> {
     // Base tokens are the bytes and specials. Merged tokens are derived from
     // them, so the file never has to state their bytes.
     let mut base: Vec<Option<Vec<u8>>> = Vec::new();
-    let place = |base: &mut Vec<Option<Vec<u8>>>, id: u32, bytes: Vec<u8>| -> Result<(), Error> {
-        let slot = id as usize;
-        if base.len() <= slot {
-            base.resize(slot + 1, None);
-        }
-        if base[slot].is_some() {
-            return Err(Error::Model(format!("token id {id} is used twice")));
-        }
-        base[slot] = Some(bytes);
-        Ok(())
-    };
     for (byte, &id) in byte_ids.iter().enumerate() {
         place(&mut base, id, vec![byte as u8])?;
     }
@@ -262,7 +247,7 @@ fn compile_bpe(root: &Node) -> Result<Bpe, Error> {
 }
 
 fn compile_char(root: &Node) -> Result<CharTokenizer, Error> {
-    expect_bare_root(root, "char-model")?;
+    reject_root_args(root)?;
     only_props(root, &["version"])?;
     let version = prop_u32(root, "version")?;
     if version != CHAR_VERSION {
@@ -314,11 +299,8 @@ fn compile_char(root: &Node) -> Result<CharTokenizer, Error> {
         None => None,
     };
 
-    let mut specials = Vec::with_capacity(specials_node.children.len());
-    for child in &specials_node.children {
-        specials.push(parse_special(child)?);
-    }
-
+    let specials = parse_specials(specials_node)?;
+    check_count(characters_node, MAX_VOCAB_SIZE, "characters")?;
     let mut chars = Vec::with_capacity(characters_node.children.len());
     for child in &characters_node.children {
         if child.name != "character" {
@@ -392,6 +374,22 @@ fn parse_byte_ids(node: &Node) -> Result<[u32; BYTE_VOCAB], Error> {
     Ok(out)
 }
 
+/// Refuse a block with more than `maximum` children before allocating for it.
+fn check_count(node: &Node, maximum: usize, what: &str) -> Result<(), Error> {
+    if node.children.len() > maximum {
+        return Err(Error::Model(format!(
+            "{} {what}; the maximum is {maximum}",
+            node.children.len()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_specials(node: &Node) -> Result<Vec<SpecialToken>, Error> {
+    check_count(node, MAX_SPECIAL_TOKENS, "special tokens")?;
+    node.children.iter().map(parse_special).collect()
+}
+
 fn parse_special(child: &Node) -> Result<SpecialToken, Error> {
     if child.name != "special" {
         return Err(Error::Model(format!(
@@ -443,21 +441,22 @@ fn parse_pretokenizer(node: &Node) -> Result<Pretokenizer, Error> {
     }
     let name = string_arg(&node.args[0], "pretokenizer")?;
     Pretokenizer::from_name(&name)
-        .ok_or_else(|| Error::Model(format!("unknown pretokenizer {name:?}")))
+        .ok_or_else(|| Error::Model(format!("unknown pretokenizer {}", preview(&name))))
 }
 
 fn parse_security(node: &Node) -> Result<Security, Error> {
     if !node.args.is_empty() || !node.children.is_empty() {
         return Err(Error::Model(
-            "`security` takes only hidden and parse-specials properties".to_owned(),
+            "`security` takes only hidden, parse-specials, and fold-spaces properties".to_owned(),
         ));
     }
-    only_props(node, &["hidden", "parse-specials"])?;
+    only_props(node, &["hidden", "parse-specials", "fold-spaces"])?;
     let hidden = match prop(node, "hidden")? {
         None => HiddenPolicy::Reject,
         Some(Value::String(name)) => HiddenPolicy::from_name(name).ok_or_else(|| {
             Error::Model(format!(
-                "unknown hidden-character policy {name:?}; use reject, strip, or allow"
+                "unknown hidden-character policy {}; use reject, strip, or allow",
+                preview(name)
             ))
         })?,
         Some(Value::Int(_)) => {
@@ -471,21 +470,25 @@ fn parse_security(node: &Node) -> Result<Security, Error> {
             return Err(Error::Model("`parse-specials` must be 0 or 1".to_owned()));
         }
     };
+    let fold_spaces = match prop(node, "fold-spaces")? {
+        None | Some(Value::Int(0)) => false,
+        Some(Value::Int(1)) => true,
+        Some(_) => {
+            return Err(Error::Model("`fold-spaces` must be 0 or 1".to_owned()));
+        }
+    };
     Ok(Security {
         hidden,
         parse_specials,
+        fold_spaces,
     })
 }
 
-fn expect_bare_root(root: &Node, name: &str) -> Result<(), Error> {
-    if root.name != name {
-        return Err(Error::Model(format!(
-            "root node must be `{name}`, found `{}`",
-            root.name
-        )));
-    }
+/// The root's name has already been matched by [`load`]; only arguments are
+/// left to refuse.
+fn reject_root_args(root: &Node) -> Result<(), Error> {
     if !root.args.is_empty() {
-        return Err(Error::Model(format!("`{name}` takes no arguments")));
+        return Err(Error::Model(format!("`{}` takes no arguments", root.name)));
     }
     Ok(())
 }
@@ -599,6 +602,40 @@ mod tests {
         let restored = bpe_from_kdl(&kdl).unwrap();
         assert_eq!(restored.pretokenizer(), tok_bpe::Pretokenizer::Superword);
         assert_eq!(restored.security(), Security::default());
+        assert!(!kdl.contains("fold-spaces"));
+    }
+
+    #[test]
+    fn space_folding_round_trips_for_both_model_kinds() {
+        let folding = Security {
+            fold_spaces: true,
+            ..Security::default()
+        };
+        let bpe = Bpe::train("ab ab ab", 260, &[])
+            .unwrap()
+            .with_security(folding);
+        let kdl = bpe_to_kdl(&bpe);
+        assert!(kdl.contains("security hidden=\"reject\" parse-specials=0 fold-spaces=1"));
+        let restored = bpe_from_kdl(&kdl).unwrap();
+        assert_eq!(restored.security(), folding);
+        assert_eq!(
+            restored.encode("ab\u{A0}ab").unwrap(),
+            restored.encode("ab ab").unwrap()
+        );
+
+        let config = Config {
+            fold_spaces: true,
+            ..Config::new(20, &[])
+        };
+        let char_model = CharTokenizer::train("a b", &config).unwrap();
+        let restored = char_from_kdl(&char_to_kdl(&char_model)).unwrap();
+        assert_eq!(restored, char_model);
+        assert!(restored.security().fold_spaces);
+
+        for bad in ["fold-spaces=2", "fold-spaces=\"yes\""] {
+            let text = kdl.replace("fold-spaces=1", bad);
+            assert!(bpe_from_kdl(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]

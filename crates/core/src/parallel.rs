@@ -3,36 +3,52 @@
 //! Every helper here returns the exact same result regardless of thread count.
 //! Rayon's indexed parallel iterators steal work dynamically across uneven
 //! inputs while collecting outputs strictly in input order.
+//!
+//! A thread count of `0` runs on Rayon's global pool, which has one worker per
+//! logical CPU, so every core the machine reports is used. An explicit count
+//! runs on a pool of exactly that size, built once and reused.
 
+use std::collections::HashMap;
 use std::num::NonZero;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
-use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
+use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use crate::limits::MAX_THREADS;
 
 /// Smallest text worth splitting across threads.
 const MIN_SHARD_BYTES: usize = 64 * 1024;
 
+/// Number of logical CPUs, at least 1.
+#[must_use]
+pub fn available_cores() -> usize {
+    thread::available_parallelism()
+        .map(NonZero::get)
+        .unwrap_or(1)
+}
+
 /// Number of workers to use for `items` units of work.
 ///
-/// `requested == 0` picks the machine's available parallelism. The result is
-/// clamped to `1..=MAX_THREADS` and to `items`.
+/// `requested == 0` uses every core: the size of Rayon's global pool. An
+/// explicit request is clamped to `1..=MAX_THREADS`. Either way the result is
+/// at most `items` (and at least 1).
 #[must_use]
 pub fn worker_count(requested: usize, items: usize) -> usize {
-    let auto = thread::available_parallelism()
-        .map(NonZero::get)
-        .unwrap_or(1);
-    let wanted = if requested == 0 { auto } else { requested };
-    wanted.clamp(1, MAX_THREADS).min(items.max(1))
+    let wanted = if requested == 0 {
+        rayon::current_num_threads().max(available_cores())
+    } else {
+        requested.clamp(1, MAX_THREADS)
+    };
+    wanted.min(items.max(1))
 }
 
 /// Apply `f` to every item across up to `threads` Rayon workers.
 ///
-/// When `threads == 0`, work runs on Rayon's shared work-stealing pool with
-/// zero thread-spawn overhead. Results are returned in input order. If a
-/// worker panics, Rayon propagates the panic to the calling thread.
+/// When `threads == 0`, work runs on Rayon's global work-stealing pool with no
+/// thread-spawn overhead. Results are returned in input order. If a worker
+/// panics, Rayon propagates the panic to the calling thread.
 pub fn map<T, R, F>(items: &[T], threads: usize, f: F) -> Vec<R>
 where
     T: Sync,
@@ -43,7 +59,7 @@ where
     if workers <= 1 || items.len() < 2 {
         return items.iter().map(f).collect();
     }
-    run_in_pool(threads, workers, || items.par_iter().map(&f).collect())
+    run_in_pool(threads, || items.par_iter().map(&f).collect())
 }
 
 /// Apply `f` to every item across up to `threads` Rayon workers, giving each
@@ -63,22 +79,35 @@ where
         let mut state = init();
         return items.iter().map(|item| f(&mut state, item)).collect();
     }
-    run_in_pool(threads, workers, || {
-        items.par_iter().map_init(&init, &f).collect()
-    })
+    run_in_pool(threads, || items.par_iter().map_init(&init, &f).collect())
 }
 
-fn run_in_pool<R: Send>(requested: usize, workers: usize, job: impl FnOnce() -> R + Send) -> R {
-    let global = rayon::current_num_threads();
-    if (requested == 0 && global <= MAX_THREADS) || workers == global {
+/// Run `job` on the global pool (`requested == 0`) or on a cached pool with
+/// exactly `requested` threads.
+fn run_in_pool<R: Send>(requested: usize, job: impl FnOnce() -> R + Send) -> R {
+    let size = requested.min(MAX_THREADS);
+    if size == 0 || size == rayon::current_num_threads() {
         return job();
     }
-    match ThreadPoolBuilder::new().num_threads(workers).build() {
-        Ok(pool) => pool.install(job),
+    match sized_pool(size) {
+        Some(pool) => pool.install(job),
         // Fall back to the global pool rather than panicking if the OS refuses
-        // to spawn a fresh pool under heavy resource pressure.
-        Err(_) => job(),
+        // to spawn threads under heavy resource pressure.
+        None => job(),
     }
+}
+
+/// A pool of exactly `size` threads, built on first use and then shared.
+fn sized_pool(size: usize) -> Option<Arc<ThreadPool>> {
+    static POOLS: OnceLock<Mutex<HashMap<usize, Arc<ThreadPool>>>> = OnceLock::new();
+    let pools = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = pools.lock().ok()?;
+    if let Some(pool) = guard.get(&size) {
+        return Some(Arc::clone(pool));
+    }
+    let pool = Arc::new(ThreadPoolBuilder::new().num_threads(size).build().ok()?);
+    guard.insert(size, Arc::clone(&pool));
+    Some(pool)
 }
 
 /// Split `text` into at most `parts` pieces, each ending just after a newline
@@ -89,18 +118,56 @@ fn run_in_pool<R: Send>(requested: usize, workers: usize, job: impl FnOnce() -> 
 /// The cut is placed only where the next character is alphanumeric. For the
 /// `Subword`, `Superword`, and `Cl100k` pretokenizers, no match starts before
 /// such a newline and continues past it, so pretokenizing each shard gives the
-/// same pieces as pretokenizing the whole text. (The GPT-2 pattern has a
-/// lookahead without an earlier newline branch that can see across a cut, so
-/// it is not covered.)
+/// same pieces as pretokenizing the whole text. The GPT-2 pattern has a
+/// lookahead without an earlier newline branch that can see across this cut;
+/// use [`shard_at_word_spaces`] for it.
 #[must_use]
 pub fn shard_at_newlines(text: &str, parts: usize) -> Vec<&str> {
-    if parts <= 1 || text.len() < MIN_SHARD_BYTES {
+    shard_with(text, parts, next_newline_cut)
+}
+
+/// Split `text` into at most `parts` pieces, each ending just after an ASCII
+/// letter that is followed by a space.
+///
+/// Pieces concatenate back to `text`. Texts under 64 KiB are not split.
+///
+/// For the GPT-2 pattern, every alternative that can contain a letter ends at
+/// the last letter of a run (contractions end in a letter, and ` ?\p{L}+` stops
+/// before a non-letter), and no alternative looks behind. A match therefore
+/// always ends at such a letter and the next one starts at the space, so each
+/// shard pretokenizes to the same pieces as the whole text.
+#[must_use]
+pub fn shard_at_word_spaces(text: &str, parts: usize) -> Vec<&str> {
+    shard_with(text, parts, next_word_space_cut)
+}
+
+/// Split `text` into at most `parts` pieces at character boundaries.
+///
+/// Pieces concatenate back to `text`. Texts under 64 KiB are not split. This
+/// suits tokenizers with no context across characters, such as a
+/// character-level tokenizer.
+#[must_use]
+pub fn shard_at_chars(text: &str, parts: usize) -> Vec<&str> {
+    shard_with(text, parts, |text, from| {
+        (from > 0 && from < text.len() && text.is_char_boundary(from)).then_some(from)
+    })
+}
+
+/// Split at up to `parts - 1` cuts found by `next_cut`, each searched from an
+/// evenly spaced target.
+fn shard_with(text: &str, parts: usize, next_cut: fn(&str, usize) -> Option<usize>) -> Vec<&str> {
+    // More shards than 64 KiB pieces only adds overhead, and the clamp also
+    // bounds the allocation below for any `parts` a caller passes.
+    let parts = parts.min(text.len() / MIN_SHARD_BYTES);
+    if parts <= 1 {
         return vec![text];
     }
     let mut shards = Vec::with_capacity(parts);
     let mut start = 0;
     for index in 1..parts {
-        let mut target = text.len() * index / parts;
+        let Some(mut target) = proportional(text.len(), index, parts) else {
+            break;
+        };
         while target < text.len() && !text.is_char_boundary(target) {
             target += 1;
         }
@@ -119,14 +186,22 @@ pub fn shard_at_newlines(text: &str, parts: usize) -> Vec<&str> {
     shards
 }
 
+/// `len * index / parts` without intermediate overflow on any pointer width.
+fn proportional(len: usize, index: usize, parts: usize) -> Option<usize> {
+    let wide = (len as u128)
+        .checked_mul(index as u128)?
+        .checked_div(parts as u128)?;
+    usize::try_from(wide).ok()
+}
+
 /// First position at or after `from` that is just past a newline followed by
 /// an alphanumeric character.
-fn next_cut(text: &str, from: usize) -> Option<usize> {
+fn next_newline_cut(text: &str, from: usize) -> Option<usize> {
     let mut search = from;
     loop {
-        let relative = text[search..].find('\n')?;
+        let relative = text.get(search..)?.find('\n')?;
         let cut = search + relative + 1;
-        match text[cut..].chars().next() {
+        match text.get(cut..)?.chars().next() {
             Some(next) if next.is_alphanumeric() => return Some(cut),
             Some(_) => search = cut,
             None => return None,
@@ -134,15 +209,29 @@ fn next_cut(text: &str, from: usize) -> Option<usize> {
     }
 }
 
+/// First position at or after `from` (and after the first byte) holding a
+/// space whose previous byte is an ASCII letter.
+fn next_word_space_cut(text: &str, from: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    (from.max(1)..bytes.len()).find(|&index| {
+        bytes.get(index) == Some(&b' ')
+            && bytes
+                .get(index - 1)
+                .is_some_and(|byte| byte.is_ascii_alphabetic())
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{map, map_with_init, shard_at_newlines};
+    use super::{
+        map, map_with_init, proportional, shard_at_chars, shard_at_newlines, shard_at_word_spaces,
+    };
 
     #[test]
     fn map_preserves_order_for_any_thread_count() {
         let items: Vec<u64> = (0..1000).collect();
         let expected: Vec<u64> = items.iter().map(|x| x * x).collect();
-        for threads in [0, 1, 2, 3, 8, 64] {
+        for threads in [0, 1, 2, 3, 8, 64, 200] {
             assert_eq!(
                 map(&items, threads, |x| x * x),
                 expected,
@@ -168,17 +257,39 @@ mod tests {
     fn shards_concatenate_back_to_the_input() {
         let line = "a line of text with ünïcode 你好 and\n";
         let text = line.repeat(10_000);
-        for parts in [1, 2, 5, 16] {
+        for parts in [1, 2, 5, 16, usize::MAX] {
             let shards = shard_at_newlines(&text, parts);
             assert_eq!(shards.concat(), text, "parts={parts}");
             for shard in &shards[..shards.len() - 1] {
                 assert!(shard.ends_with('\n'));
             }
+            let spaced = shard_at_word_spaces(&text, parts);
+            assert_eq!(spaced.concat(), text, "word spaces parts={parts}");
+            for shard in &spaced[1..] {
+                assert!(shard.starts_with(' '));
+            }
+            let chars = shard_at_chars(&text, parts);
+            assert_eq!(chars.concat(), text, "chars parts={parts}");
+            if parts > 1 {
+                assert!(chars.len() > 1, "chars parts={parts}");
+            }
         }
+    }
+
+    #[test]
+    fn huge_part_counts_do_not_allocate_or_overflow() {
+        let text = "word ".repeat(20_000);
+        assert!(shard_at_newlines(&text, usize::MAX).len() <= text.len() / (64 * 1024));
+        assert_eq!(
+            proportional(usize::MAX, usize::MAX, usize::MAX),
+            Some(usize::MAX)
+        );
+        assert_eq!(proportional(10, 3, 0), None);
     }
 
     #[test]
     fn short_text_is_not_sharded() {
         assert_eq!(shard_at_newlines("short\ntext", 8), vec!["short\ntext"]);
+        assert_eq!(shard_at_word_spaces("short text", 8), vec!["short text"]);
     }
 }

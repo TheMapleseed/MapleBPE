@@ -1,60 +1,83 @@
 //! Asynchronous Tokio I/O and non-blocking compute helpers.
 //!
-//! Every file read enforces byte limits while streaming, every write is atomic
-//! via temporary-file rename, concurrent multi-file reads bound open file
-//! descriptors with a [`Semaphore`], and CPU-heavy parsing or tokenization
-//! runs off the Tokio reactor via [`tokio::task::spawn_blocking`] (backed by
-//! Rayon for batch and parallel work).
+//! File reads and atomic writes run the synchronous implementations (such as
+//! [`crate::atomic_write`]) on Tokio's blocking pool, so the async and sync paths share
+//! one set of limits and checks. Concurrent multi-file reads keep at most
+//! [`MAX_CONCURRENT_FILES`] files open and share one total byte budget.
+//! CPU-heavy parsing, serialization, and tokenization run off the Tokio
+//! reactor via [`tokio::task::spawn_blocking`] (backed by Rayon for batch and
+//! parallel work).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 use tok_bpe::Bpe;
 use tok_char::CharTokenizer;
-use tok_core::error::io_at;
 use tok_core::limits::MAX_MODEL_FILE_BYTES;
 use tok_core::{Error, Tokenizer};
 
+use crate::file::{SharedBudget, atomic_write, read_bounded, read_stream};
 use crate::{Loaded, bpe_to_kdl, char_to_kdl, model_kdl};
 
-/// Maximum number of files opened simultaneously by [`read_files_concurrently`],
+/// Maximum number of files read at the same time by [`read_files_concurrently`],
 /// preventing file-descriptor exhaustion on large file lists.
-const MAX_CONCURRENT_FILES: usize = 32;
+pub const MAX_CONCURRENT_FILES: usize = 32;
+
+/// Run `job` on Tokio's blocking pool, reporting a panic or cancellation as an
+/// [`Error::Internal`] instead of unwinding into the caller.
+async fn blocking<T: Send + 'static>(
+    what: &'static str,
+    job: impl FnOnce() -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    match tokio::task::spawn_blocking(job).await {
+        Ok(result) => result,
+        Err(err) if err.is_panic() => Err(Error::Internal(panicked(what))),
+        Err(_) => Err(Error::Internal(cancelled(what))),
+    }
+}
+
+fn panicked(what: &'static str) -> &'static str {
+    match what {
+        "read" => "a file-read task panicked",
+        "write" => "a file-write task panicked",
+        "parse" => "a model-parse task panicked",
+        "serialize" => "a model-serialize task panicked",
+        "encode" => "an encode task panicked",
+        _ => "a background task panicked",
+    }
+}
+
+fn cancelled(what: &'static str) -> &'static str {
+    match what {
+        "read" => "a file-read task was cancelled",
+        "write" => "a file-write task was cancelled",
+        "parse" => "a model-parse task was cancelled",
+        "serialize" => "a model-serialize task was cancelled",
+        "encode" => "an encode task was cancelled",
+        _ => "a background task was cancelled",
+    }
+}
 
 /// Read a UTF-8 file of at most `max` bytes asynchronously.
 ///
 /// The size cap is enforced incrementally as bytes arrive, so an oversized or
 /// endless stream is rejected before exhausting memory.
 pub async fn read_limited_async(path: &Path, max: u64) -> Result<String, Error> {
-    let mut file = File::open(path).await.map_err(|err| io_at(path, err))?;
-    let mut buf = Vec::new();
-    let mut chunk = vec![0u8; 64 * 1024];
-    loop {
-        let read = file
-            .read(&mut chunk)
-            .await
-            .map_err(|err| io_at(path, err))?;
-        if read == 0 {
-            break;
-        }
-        let next = (buf.len() as u64)
-            .checked_add(read as u64)
-            .ok_or(Error::CountOverflow)?;
-        if next > max {
-            return Err(Error::Model(format!(
-                "{} exceeds the {max}-byte file limit",
-                path.display()
-            )));
-        }
-        buf.extend_from_slice(&chunk[..read]);
-    }
-    String::from_utf8(buf)
-        .map_err(|_| Error::Model(format!("{} is not valid UTF-8", path.display())))
+    let path = path.to_path_buf();
+    blocking("read", move || read_bounded(&path, max, None)).await
+}
+
+/// Read standard input as UTF-8, refusing more than `max` bytes.
+pub async fn read_stdin_limited_async(max: u64) -> Result<String, Error> {
+    blocking("read", move || {
+        let label = Path::new("standard input");
+        let bytes = read_stream(std::io::stdin().lock(), max, None, label)?;
+        String::from_utf8(bytes)
+            .map_err(|_| Error::Model("standard input is not valid UTF-8".to_owned()))
+    })
+    .await
 }
 
 /// Read a model or vocabulary file asynchronously under the standard size limit.
@@ -62,38 +85,59 @@ pub async fn read_model_file_async(path: &Path) -> Result<String, Error> {
     read_limited_async(path, MAX_MODEL_FILE_BYTES).await
 }
 
-/// Read multiple UTF-8 files concurrently on Tokio, each bounded by `max_each`
-/// bytes, returning their contents in the exact order of `paths`.
+/// Read multiple UTF-8 files concurrently, each bounded by `max_each` bytes and
+/// all together by `max_total` bytes, returning their contents in the exact
+/// order of `paths`.
+///
+/// At most [`MAX_CONCURRENT_FILES`] reads are in flight. On the first failure
+/// the remaining reads are told to stop and are awaited before the error is
+/// returned, so no file handle outlives the call.
 pub async fn read_files_concurrently(
     paths: &[PathBuf],
     max_each: u64,
+    max_total: u64,
 ) -> Result<Vec<String>, Error> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    if paths.len() == 1 {
-        return Ok(vec![read_limited_async(&paths[0], max_each).await?]);
-    }
-
-    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_FILES));
+    let budget = Arc::new(SharedBudget::new(max_total));
     let mut set: JoinSet<Result<(usize, String), Error>> = JoinSet::new();
-    for (index, path) in paths.iter().cloned().enumerate() {
-        let limiter = Arc::clone(&limiter);
-        set.spawn(async move {
-            let _permit = limiter
-                .acquire_owned()
-                .await
-                .map_err(|_| Error::Internal("file-read semaphore closed"))?;
-            let text = read_limited_async(&path, max_each).await?;
-            Ok((index, text))
-        });
+    let mut queue = paths.iter().cloned().enumerate();
+    let mut slots: Vec<Option<String>> = vec![None; paths.len()];
+
+    let spawn_next = |set: &mut JoinSet<_>, queue: &mut dyn Iterator<Item = (usize, PathBuf)>| {
+        if let Some((index, path)) = queue.next() {
+            let budget = Arc::clone(&budget);
+            set.spawn_blocking(move || {
+                read_bounded(&path, max_each, Some(&budget)).map(|text| (index, text))
+            });
+        }
+    };
+    for _ in 0..MAX_CONCURRENT_FILES {
+        spawn_next(&mut set, &mut queue);
     }
 
-    let mut slots: Vec<Option<String>> = vec![None; paths.len()];
+    let mut failure = None;
     while let Some(joined) = set.join_next().await {
-        let (index, text) =
-            joined.map_err(|_| Error::Internal("async file-read task failed"))??;
-        slots[index] = Some(text);
+        let outcome = match joined {
+            Ok(result) => result,
+            Err(err) if err.is_panic() => Err(Error::Internal(panicked("read"))),
+            Err(_) => Err(Error::Internal(cancelled("read"))),
+        };
+        match outcome {
+            Ok((index, text)) => {
+                if let Some(slot) = slots.get_mut(index) {
+                    *slot = Some(text);
+                }
+                spawn_next(&mut set, &mut queue);
+            }
+            Err(err) => {
+                budget.stop();
+                failure = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = failure {
+        set.shutdown().await;
+        return Err(err);
     }
 
     slots
@@ -102,68 +146,38 @@ pub async fn read_files_concurrently(
         .collect()
 }
 
-/// Write `contents` atomically to `path` using Tokio file I/O.
+/// Write `contents` atomically to `path` on Tokio's blocking pool.
+///
+/// Same behaviour as [`crate::atomic_write`].
 pub async fn atomic_write_async(path: &Path, contents: &str) -> Result<(), Error> {
-    let parent = match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    };
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| Error::Model(format!("cannot write to {}", path.display())))?;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
-    let mut temporary_name = std::ffi::OsString::from(".");
-    temporary_name.push(file_name);
-    temporary_name.push(format!(".{}.{nanos}.tmp", std::process::id()));
-    let temporary = parent.join(temporary_name);
-
-    let write_result = async {
-        let mut file = File::create(&temporary)
-            .await
-            .map_err(|err| io_at(&temporary, err))?;
-        file.write_all(contents.as_bytes())
-            .await
-            .map_err(|err| io_at(&temporary, err))?;
-        file.sync_all()
-            .await
-            .map_err(|err| io_at(&temporary, err))?;
-        tokio::fs::rename(&temporary, path)
-            .await
-            .map_err(|err| io_at(path, err))?;
-        if let Ok(dir) = File::open(parent).await {
-            let _ = dir.sync_all().await;
-        }
-        Ok(())
-    }
-    .await;
-
-    if write_result.is_err() {
-        let _ = tokio::fs::remove_file(&temporary).await;
-    }
-    write_result
+    let path = path.to_path_buf();
+    let contents = contents.to_owned();
+    blocking("write", move || atomic_write(&path, &contents)).await
 }
 
 /// Read and validate a model file asynchronously, parsing on Tokio's blocking
 /// pool so large models do not stall async I/O tasks.
 pub async fn load_async(path: impl AsRef<Path>) -> Result<Loaded, Error> {
     let text = read_model_file_async(path.as_ref()).await?;
-    tokio::task::spawn_blocking(move || model_kdl::load(&text))
-        .await
-        .map_err(|_| Error::Internal("model parse task failed"))?
+    blocking("parse", move || model_kdl::load(&text)).await
 }
 
 /// Format and write a BPE model to `path` as KDL asynchronously.
+///
+/// Formatting runs on Tokio's blocking pool on a copy of the model, so a large
+/// vocabulary does not stall async tasks.
 pub async fn save_bpe_async(path: impl AsRef<Path>, model: &Bpe) -> Result<(), Error> {
-    let kdl = bpe_to_kdl(model);
+    let model = model.clone();
+    let kdl = blocking("serialize", move || Ok(bpe_to_kdl(&model))).await?;
     atomic_write_async(path.as_ref(), &kdl).await
 }
 
 /// Format and write a character-level model to `path` as KDL asynchronously.
+///
+/// Formatting runs on Tokio's blocking pool on a copy of the model.
 pub async fn save_char_async(path: impl AsRef<Path>, model: &CharTokenizer) -> Result<(), Error> {
-    let kdl = char_to_kdl(model);
+    let model = model.clone();
+    let kdl = blocking("serialize", move || Ok(char_to_kdl(&model))).await?;
     atomic_write_async(path.as_ref(), &kdl).await
 }
 
@@ -174,9 +188,7 @@ pub async fn encode_bpe_async(
     text: String,
     threads: usize,
 ) -> Result<Vec<u32>, Error> {
-    tokio::task::spawn_blocking(move || model.encode_parallel(&text, threads))
-        .await
-        .map_err(|_| Error::Internal("async encode task failed"))?
+    blocking("encode", move || model.encode_parallel(&text, threads)).await
 }
 
 /// Encode a batch of texts off the Tokio reactor, dispatching onto Rayon's
@@ -189,12 +201,11 @@ pub async fn encode_batch_async<T>(
 where
     T: Tokenizer + 'static,
 {
-    tokio::task::spawn_blocking(move || {
+    blocking("encode", move || {
         let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        tokenizer.encode_batch(&refs, threads)
+        Ok(tokenizer.encode_batch(&refs, threads))
     })
     .await
-    .map_err(|_| Error::Internal("async batch encode task failed"))
 }
 
 #[cfg(test)]
@@ -205,14 +216,14 @@ mod tests {
     use tok_bpe::{Bpe, Tokenizer};
 
     use super::{
-        encode_batch_async, encode_bpe_async, load_async, read_files_concurrently,
-        read_limited_async, save_bpe_async,
+        atomic_write_async, encode_batch_async, encode_bpe_async, load_async,
+        read_files_concurrently, read_limited_async, save_bpe_async, save_char_async,
     };
     use crate::Loaded;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/async-format-tests")
+        let dir = std::env::temp_dir()
+            .join(format!("tok-formats-async-{}", std::process::id()))
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -243,23 +254,43 @@ mod tests {
         assert_eq!(batch[0].as_ref().unwrap(), &model.encode("red").unwrap());
         assert_eq!(batch[1].as_ref().unwrap(), &model.encode("blue").unwrap());
 
+        let char_model =
+            tok_char::CharTokenizer::train("hello world", &tok_char::Config::new(40, &[])).unwrap();
+        let char_path = dir.join("char.kdl");
+        save_char_async(&char_path, &char_model).await.unwrap();
+        let Loaded::Char(loaded_char) = load_async(&char_path).await.unwrap() else {
+            panic!("expected char model");
+        };
+        assert_eq!(loaded_char, char_model);
+
+        assert!(atomic_write_async(&dir, "x").await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
-    async fn concurrent_reads_preserve_input_order_and_limits() {
+    async fn concurrent_reads_preserve_order_and_enforce_both_limits() {
         let dir = scratch("concurrent");
         let mut paths = Vec::new();
-        for i in 0..8 {
+        for i in 0..80 {
             let p = dir.join(format!("part-{i}.txt"));
-            std::fs::write(&p, format!("chunk-{i}")).unwrap();
+            std::fs::write(&p, format!("chunk-{i:02}")).unwrap();
             paths.push(p);
         }
-        let got = read_files_concurrently(&paths, 1024).await.unwrap();
-        let expected: Vec<String> = (0..8).map(|i| format!("chunk-{i}")).collect();
+        let got = read_files_concurrently(&paths, 1024, u64::MAX)
+            .await
+            .unwrap();
+        let expected: Vec<String> = (0..80).map(|i| format!("chunk-{i:02}")).collect();
         assert_eq!(got, expected);
 
         assert!(read_limited_async(&paths[0], 3).await.is_err());
+        assert!(read_files_concurrently(&paths, 3, u64::MAX).await.is_err());
+        assert!(read_files_concurrently(&paths, 1024, 100).await.is_err());
+        paths.push(dir.join("missing.txt"));
+        assert!(
+            read_files_concurrently(&paths, 1024, u64::MAX)
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

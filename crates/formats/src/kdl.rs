@@ -5,13 +5,16 @@
 //! terminators, and quoted strings with `\\ \" \n \r \t \b \f \/ \u{...}`
 //! escapes. A leading byte-order mark is skipped.
 //!
-//! Reading is bounded: nesting depth and node count are capped, so a hostile
-//! file cannot exhaust memory or the stack.
+//! Reading is bounded: nesting depth, node count, arguments and properties
+//! per node, identifier length, and string length are all capped, so a hostile
+//! file cannot exhaust memory or the stack. Values must be separated by
+//! whitespace and every node must end at a newline, `;`, `}`, a comment, or
+//! the end of the file.
 
 use std::fmt::Write as _;
 
 use tok_core::Error;
-use tok_core::limits::{MAX_SPECIAL_TOKENS, MAX_VOCAB_SIZE};
+use tok_core::limits::{MAX_SPECIAL_TOKENS, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
 
 /// Deepest block nesting a model file may use.
 const MAX_DEPTH: usize = 4;
@@ -19,6 +22,18 @@ const MAX_DEPTH: usize = 4;
 /// Most nodes a model file may contain. Every merge, special token, byte
 /// mapping, and character is one node, so the cap follows the vocabulary cap.
 const MAX_NODES: usize = 2 * MAX_VOCAB_SIZE + 2 * MAX_SPECIAL_TOKENS + 1024;
+
+/// Most positional arguments one node may carry. Model nodes use at most one.
+const MAX_ARGS: usize = 16;
+
+/// Most properties one node may carry. Model nodes use at most three.
+const MAX_PROPS: usize = 16;
+
+/// Longest node or property name.
+const MAX_IDENT_BYTES: usize = 64;
+
+/// Longest decoded string value: strings hold special-token text.
+const MAX_STRING_BYTES: usize = MAX_TOKEN_BYTES;
 
 /// A node argument or property value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,6 +166,7 @@ impl<'a> Parser<'a> {
             return Err(self.err("model file has too many nodes"));
         }
         let name = self.parse_ident()?;
+        self.expect_separator()?;
         let mut args = Vec::new();
         let mut props = Vec::new();
         let mut children = Vec::new();
@@ -168,11 +184,20 @@ impl<'a> Parser<'a> {
                         return Err(self.err("blocks are nested too deeply"));
                     }
                     children = self.parse_children(depth + 1)?;
+                    self.expect_node_end()?;
                     break;
                 }
-                Some(b'"') => args.push(Value::String(self.parse_string()?)),
-                Some(b'0'..=b'9') => args.push(Value::Int(self.parse_u32()?)),
+                Some(b'"' | b'0'..=b'9') => {
+                    if args.len() >= MAX_ARGS {
+                        return Err(self.err("node has too many arguments"));
+                    }
+                    args.push(self.parse_value()?);
+                    self.expect_separator()?;
+                }
                 Some(b'A'..=b'Z' | b'a'..=b'z' | b'_') => {
+                    if props.len() >= MAX_PROPS {
+                        return Err(self.err("node has too many properties"));
+                    }
                     let key = self.parse_ident()?;
                     self.skip_horizontal();
                     if self.peek() != Some(b'=') {
@@ -181,6 +206,7 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     self.skip_horizontal();
                     props.push((key, self.parse_value()?));
+                    self.expect_separator()?;
                 }
                 Some(byte) => {
                     return Err(self.err(&format!("unexpected byte {byte:#x}")));
@@ -233,8 +259,31 @@ impl<'a> Parser<'a> {
             Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')
         ) {
             self.pos += 1;
+            if self.pos - start > MAX_IDENT_BYTES {
+                return Err(self.err("identifier is too long"));
+            }
         }
         Ok(self.input[start..self.pos].to_owned())
+    }
+
+    /// After a name or value: whitespace, a block, a comment, or the end of
+    /// the node must follow, so `a"b"` or `id=1x` are not read as two tokens.
+    fn expect_separator(&self) -> Result<(), Error> {
+        match self.peek() {
+            None | Some(b' ' | b'\t' | b'\r' | b'\n' | b';' | b'}' | b'{') => Ok(()),
+            Some(b'/') if self.starts_with("//") => Ok(()),
+            Some(_) => Err(self.err("expected whitespace after a value")),
+        }
+    }
+
+    /// After a child block: only the end of the node may follow.
+    fn expect_node_end(&mut self) -> Result<(), Error> {
+        self.skip_horizontal();
+        match self.peek() {
+            None | Some(b'\n' | b';' | b'}') => Ok(()),
+            Some(b'/') if self.starts_with("//") => Ok(()),
+            Some(_) => Err(self.err("expected the end of the node after '}'")),
+        }
     }
 
     fn parse_u32(&mut self) -> Result<u32, Error> {
@@ -282,6 +331,9 @@ impl<'a> Parser<'a> {
                     out.push(other);
                     self.pos += other.len_utf8();
                 }
+            }
+            if out.len() > MAX_STRING_BYTES {
+                return Err(self.err("string is too long"));
             }
         }
     }
@@ -433,6 +485,27 @@ mod tests {
     fn rejects_excessive_nesting() {
         let text = "a {".repeat(8) + &"}".repeat(8);
         assert!(parse_document(&text).is_err());
+    }
+
+    #[test]
+    fn rejects_values_without_separators() {
+        assert!(parse_document("n \"a\"\"b\"").is_err());
+        assert!(parse_document("n id=1x").is_err());
+        assert!(parse_document("n\"a\"").is_err());
+        assert!(parse_document("root {\n    a { } b\n}").is_err());
+        assert!(parse_document("root {\n    a 1; b 2\n}").is_ok());
+        assert!(parse_document("n 1 // trailing\n").is_ok());
+    }
+
+    #[test]
+    fn rejects_oversized_nodes_names_and_strings() {
+        let many_args = format!("n{}", " 1".repeat(17));
+        assert!(parse_document(&many_args).is_err());
+        let many_props: String = (0..17).map(|i| format!(" p{i}=1")).collect();
+        assert!(parse_document(&format!("n{many_props}")).is_err());
+        assert!(parse_document(&"n".repeat(65)).is_err());
+        let long = format!("n \"{}\"", "x".repeat(65_537));
+        assert!(parse_document(&long).is_err());
     }
 
     #[test]

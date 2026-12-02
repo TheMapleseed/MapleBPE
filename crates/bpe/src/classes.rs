@@ -1,53 +1,18 @@
 //! Unicode character classes for the hand-written pretokenizers.
 //!
-//! The tables come from `regex-syntax`, the same crate the regex engines use,
+//! The tables come from [`tok_core::unicode`], built from the same Unicode data the regex engines use,
 //! so these classes match `\p{L}`, `\p{N}`, `\p{M}`, `\s`, and the subword
 //! letter subsets exactly. ASCII takes an inline fast path and never touches
 //! the tables.
 
-use std::sync::OnceLock;
+use tok_core::unicode::CharClass;
 
-use regex_syntax::ParserBuilder;
-use regex_syntax::hir::{Class, HirKind};
-
-/// Sorted, non-overlapping inclusive ranges of one Unicode class.
-type Ranges = Vec<(char, char)>;
-
-fn ranges(pattern: &str) -> Ranges {
-    let Ok(hir) = ParserBuilder::new().unicode(true).build().parse(pattern) else {
-        return Vec::new();
-    };
-    match hir.kind() {
-        HirKind::Class(Class::Unicode(class)) => class
-            .ranges()
-            .iter()
-            .map(|range| (range.start(), range.end()))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-static LETTERS: OnceLock<Ranges> = OnceLock::new();
-static NUMBERS: OnceLock<Ranges> = OnceLock::new();
-static SPACES: OnceLock<Ranges> = OnceLock::new();
-static MARKS: OnceLock<Ranges> = OnceLock::new();
-static SUBWORD_UPPER: OnceLock<Ranges> = OnceLock::new();
-static SUBWORD_LOWER: OnceLock<Ranges> = OnceLock::new();
-
-fn contains(table: &'static OnceLock<Ranges>, pattern: &str, ch: char) -> bool {
-    let table = table.get_or_init(|| ranges(pattern));
-    table
-        .binary_search_by(|&(start, end)| {
-            if end < ch {
-                std::cmp::Ordering::Less
-            } else if start > ch {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
-}
+static LETTERS: CharClass = CharClass::new(r"\p{L}");
+static NUMBERS: CharClass = CharClass::new(r"\p{N}");
+static SPACES: CharClass = CharClass::new(r"\s");
+static MARKS: CharClass = CharClass::new(r"\p{M}");
+static SUBWORD_UPPER: CharClass = CharClass::new(r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]");
+static SUBWORD_LOWER: CharClass = CharClass::new(r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]");
 
 /// `\p{L}`: any letter.
 #[inline]
@@ -56,7 +21,14 @@ pub(crate) fn is_letter(ch: char) -> bool {
     if ch.is_ascii() {
         return ch.is_ascii_alphabetic();
     }
-    contains(&LETTERS, r"\p{L}", ch)
+    LETTERS.contains(ch)
+}
+
+/// `[^\s\p{L}\p{N}]`: the "other" class shared by the GPT-2 and cl100k patterns.
+#[inline]
+#[must_use]
+pub(crate) fn is_other(ch: char) -> bool {
+    !is_space(ch) && !is_letter(ch) && !is_number(ch)
 }
 
 /// `\p{N}`: any number, including digits of other scripts.
@@ -66,7 +38,7 @@ pub(crate) fn is_number(ch: char) -> bool {
     if ch.is_ascii() {
         return ch.is_ascii_digit();
     }
-    contains(&NUMBERS, r"\p{N}", ch)
+    NUMBERS.contains(ch)
 }
 
 /// `\s`: Unicode White_Space.
@@ -76,7 +48,7 @@ pub(crate) fn is_space(ch: char) -> bool {
     if ch.is_ascii() {
         return is_ascii_space(ch as u8);
     }
-    contains(&SPACES, r"\s", ch)
+    SPACES.contains(ch)
 }
 
 /// `\p{M}`: any combining mark.
@@ -86,7 +58,7 @@ pub(crate) fn is_mark(ch: char) -> bool {
     if ch.is_ascii() {
         return false;
     }
-    contains(&MARKS, r"\p{M}", ch)
+    MARKS.contains(ch)
 }
 
 /// `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]`.
@@ -96,7 +68,7 @@ pub(crate) fn is_subword_upper(ch: char) -> bool {
     if ch.is_ascii() {
         return ch.is_ascii_uppercase();
     }
-    contains(&SUBWORD_UPPER, r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]", ch)
+    SUBWORD_UPPER.contains(ch)
 }
 
 /// `[\p{Ll}\p{Lm}\p{Lo}\p{M}]`.
@@ -106,7 +78,7 @@ pub(crate) fn is_subword_lower(ch: char) -> bool {
     if ch.is_ascii() {
         return ch.is_ascii_lowercase();
     }
-    contains(&SUBWORD_LOWER, r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]", ch)
+    SUBWORD_LOWER.contains(ch)
 }
 
 /// ASCII bytes that match `\s`.

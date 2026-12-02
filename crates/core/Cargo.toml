@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 rayon.workspace = true
+regex-syntax.workspace = true
 
 [lints]
 workspace = true

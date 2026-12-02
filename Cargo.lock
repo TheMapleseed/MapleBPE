@@ -27,12 +27,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
-name = "bytes"
-version = "1.12.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
-
-[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -205,7 +199,6 @@ name = "tok-bpe"
 version = "0.2.0"
 dependencies = [
  "fancy-regex",
- "regex-syntax",
  "tok-core",
 ]
 
@@ -232,6 +225,7 @@ name = "tok-core"
 version = "0.2.0"
 dependencies = [
  "rayon",
+ "regex-syntax",
 ]
 
 [[package]]
@@ -251,7 +245,6 @@ version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
 dependencies = [
- "bytes",
  "pin-project-lite",
  "tokio-macros",
 ]

@@ -29,6 +29,7 @@ mod classes;
 mod merge;
 mod model;
 mod pretokenize;
+mod scan;
 mod scanners;
 mod train;
 

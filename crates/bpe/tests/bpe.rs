@@ -47,6 +47,7 @@ fn train_with(text: &str, vocab_size: usize, transition: Transition) -> Bpe {
         special_tokens: &[],
         transition,
         hidden: HiddenPolicy::Reject,
+        fold_spaces: false,
         threads: 2,
     };
     Bpe::train_with(text, &config).unwrap().model
@@ -163,6 +164,7 @@ fn specials_are_atomic_and_the_longest_match_wins() {
         security: Security {
             hidden: HiddenPolicy::Reject,
             parse_specials: true,
+            fold_spaces: false,
         },
     })
     .unwrap();
@@ -227,6 +229,7 @@ fn hidden_characters_follow_the_policy_on_encode() {
         security: Security {
             hidden: HiddenPolicy::Strip,
             parse_specials: false,
+            fold_spaces: false,
         },
     })
     .unwrap();
@@ -340,6 +343,7 @@ fn transition_must_fit_the_vocabulary() {
         special_tokens: &[],
         transition: Transition::At(10),
         hidden: HiddenPolicy::Reject,
+        fold_spaces: false,
         threads: 1,
     };
     assert!(matches!(
@@ -364,6 +368,7 @@ fn thread_count_changes_speed_not_the_model() {
             special_tokens: &["<|e|>"],
             transition: Transition::Modern,
             hidden: HiddenPolicy::Reject,
+            fold_spaces: false,
             threads,
         };
         Bpe::train_with(&text, &config).unwrap().model

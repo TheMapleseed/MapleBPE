@@ -54,6 +54,14 @@ pub enum Error {
         /// Byte offset of the character in the input.
         byte_offset: usize,
     },
+    /// Input stacked more than [`crate::hidden::MAX_COMBINING_MARKS`]
+    /// combining marks in a row and the policy rejects it.
+    CombiningMarkRun {
+        /// Byte offset of the first mark past the limit.
+        byte_offset: usize,
+        /// The per-run cap.
+        maximum: usize,
+    },
     /// A frequency or a byte length overflowed.
     CountOverflow,
     /// `ids` contained a token id this tokenizer does not define.
@@ -104,7 +112,7 @@ impl std::fmt::Display for Error {
             ),
             Error::EmptySpecialToken => write!(f, "special tokens must not be empty"),
             Error::DuplicateSpecialToken(token) => {
-                write!(f, "duplicate special token {token:?}")
+                write!(f, "duplicate special token {}", preview(token))
             }
             Error::SpecialTokenTooLong { len, maximum } => {
                 write!(f, "special token is {len} bytes; the maximum is {maximum}")
@@ -118,9 +126,21 @@ impl std::fmt::Display for Error {
             Error::HiddenCharacter {
                 codepoint,
                 byte_offset,
+            } => {
+                let kind = char::from_u32(*codepoint)
+                    .and_then(crate::hidden::describe)
+                    .unwrap_or("hidden or invisible character");
+                write!(
+                    f,
+                    "{kind} U+{codepoint:04X} at byte {byte_offset} is not allowed by the hidden-character policy"
+                )
+            }
+            Error::CombiningMarkRun {
+                byte_offset,
+                maximum,
             } => write!(
                 f,
-                "hidden or invisible character U+{codepoint:04X} at byte {byte_offset} is not allowed by the hidden-character policy"
+                "more than {maximum} combining marks in a row at byte {byte_offset} are not allowed by the hidden-character policy"
             ),
             Error::CountOverflow => write!(f, "a count or byte length overflowed"),
             Error::UnknownToken(id) => write!(f, "unknown token id {id}"),
@@ -145,6 +165,24 @@ impl std::error::Error for Error {
             _ => None,
         }
     }
+}
+
+/// Quote untrusted `text` for an error message, escaped and cut to at most
+/// [`MAX_ERROR_PREVIEW_BYTES`](crate::limits::MAX_ERROR_PREVIEW_BYTES) bytes.
+///
+/// Long input is shortened at a character boundary and the total length is
+/// appended, so a huge malformed file cannot balloon an error message.
+#[must_use]
+pub fn preview(text: &str) -> String {
+    let limit = crate::limits::MAX_ERROR_PREVIEW_BYTES;
+    if text.len() <= limit {
+        return format!("{text:?}");
+    }
+    let mut cut = limit;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{:?}... ({} bytes)", &text[..cut], text.len())
 }
 
 /// Wrap an I/O error with the path it came from.

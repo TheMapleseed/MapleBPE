@@ -1,0 +1,9 @@
+[package]
+name = "bpe"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Byte-level byte pair encoding, written from scratch"
+publish = false
+
+[dependencies]

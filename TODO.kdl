@@ -40,3 +40,10 @@ todo-log "single-thread encode speed, continued" {
         result "slower in 3 of 3 interleaved pairs: 235/250/239 MB/s against 253/253/260 MB/s; reverted"
     }
 }
+
+todo-log-next "single-thread encode speed, attempt 3" {
+    attempt id="cache-before-exact" status="reverted" commit="none" {
+        change "check the document cache before the exact-token table, and cache exact hits too"
+        result "slower in 3 of 3 interleaved pairs: 202/224/223 MB/s against 248/255/266 MB/s (about 12-15%); reverted"
+    }
+}

@@ -59,7 +59,7 @@ concat_sources "$LIBRARY/core/src" "$LIBRARY/std/src" \
     | perl -CSD -pe 's/[\x{FE0F}\x{200D}\x{06DD}\x{13430}-\x{1343F}]//g' > "$WORK/train.txt"
 
 mkdir -p models
-"$BIN" train --vocab-size 32000 --output models/rust-std-superword-32k.kdl -- "$WORK/train.txt"
-"$BIN" train --vocab-size 128000 --output models/rust-std-superword-128k.kdl -- "$WORK/train.txt"
+"$BIN" train --force --vocab-size 32000 --output models/rust-std-superword-32k.kdl -- "$WORK/train.txt"
+"$BIN" train --force --vocab-size 128000 --output models/rust-std-superword-128k.kdl -- "$WORK/train.txt"
 
 echo "done"

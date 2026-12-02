@@ -103,11 +103,16 @@ fn create_temporary(parent: &Path, file_name: &std::ffi::OsStr) -> Result<(PathB
         name.push(file_name);
         name.push(format!(".{}.{count}.{nanos}.tmp", std::process::id()));
         let temporary = parent.join(name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // New files are owner-only. A file that is replaced keeps its existing
+        // permissions (copied before any data is written; see `atomic_write`).
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&temporary) {
             Ok(file) => return Ok((temporary, file)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => last_error = Some(err),
             Err(err) => return Err(io_at(&temporary, err)),
@@ -288,6 +293,18 @@ mod tests {
         let path = dir.join("secret.kdl");
         std::fs::write(&path, "old").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        atomic_write(&path, "new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_creates_new_files_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("new-mode");
+        let path = dir.join("fresh.kdl");
         atomic_write(&path, "new").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);

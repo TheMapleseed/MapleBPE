@@ -1,7 +1,10 @@
 //! Encoding benchmark: tok-bpe against tiktoken-rs, Hugging Face tokenizers,
 //! and a naive minbpe-style reference, all on the same vocabulary.
 //!
-//! Usage: tok-bench <model.kdl> <cl100k_base.tiktoken> <tokenizer.json> <text> [iterations]
+//! Usage: tok-bench <model.kdl> <cl100k_base.tiktoken> <text> [iterations]
+//!
+//! The Hugging Face tokenizer is built in memory from the same `.kdl` model,
+//! so no `.json` file is written or read.
 //!
 //! Every implementation must produce identical ids before it is timed.
 
@@ -21,13 +24,12 @@ type BoxResult<T> = Result<T, Box<dyn Error>>;
 
 fn main() -> BoxResult<()> {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() < 5 {
+    if args.len() < 4 {
         return Err(
-            "usage: tok-bench <model.kdl> <cl100k_base.tiktoken> <tokenizer.json> <text> [iterations]"
-                .into(),
+            "usage: tok-bench <model.kdl> <cl100k_base.tiktoken> <text> [iterations]".into(),
         );
     }
-    let iterations: usize = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(5);
+    let iterations: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(5);
     if iterations == 0 {
         return Err("iterations must be at least 1".into());
     }
@@ -36,7 +38,7 @@ fn main() -> BoxResult<()> {
         tok_formats::Loaded::Bpe(model) => *model,
         tok_formats::Loaded::Char(_) => return Err("expected a BPE model".into()),
     };
-    let text = fs::read_to_string(&args[4])?;
+    let text = fs::read_to_string(&args[3])?;
     let bytes = text.len() as f64;
     let lines: Vec<&str> = text.lines().collect();
     let threads = std::thread::available_parallelism()?.get();
@@ -54,7 +56,7 @@ fn main() -> BoxResult<()> {
     );
 
     let tiktoken = load_tiktoken(&args[2], model.pretokenizer())?;
-    let hf = load_hf(&args[3])?;
+    let hf = build_hf(&model)?;
     let naive = Naive::new(&model);
 
     // Every implementation must agree before any timing is reported.
@@ -354,10 +356,12 @@ fn load_tiktoken(path: &str, pretokenizer: Pretokenizer) -> BoxResult<tiktoken_r
     )?)
 }
 
-/// Load a `tokenizer.json`. Files from older writers go through the upgrade
-/// pass first, because the reader only accepts the canonical form.
-fn load_hf(path: &str) -> BoxResult<tokenizers::pipeline::Tokenizer> {
-    let canonical = tokenizers::canonicalize_file(path).map_err(|e| format!("{e:?}"))?;
+/// Build the Hugging Face tokenizer for `model` in memory: export it as a
+/// `tokenizer.json` string, run the upgrade pass (a no-op for current output,
+/// kept so the reader always gets the canonical form), and load it.
+fn build_hf(model: &Bpe) -> BoxResult<tokenizers::pipeline::Tokenizer> {
+    let json = tok_formats::hf::export(model).map_err(|e| format!("{e}"))?;
+    let canonical = tokenizers::canonicalize_str(&json).map_err(|e| format!("{e:?}"))?;
     Ok(tokenizers::from_json(&canonical).map_err(|e| format!("{e:?}"))?)
 }
 

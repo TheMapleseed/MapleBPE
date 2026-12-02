@@ -25,7 +25,9 @@ and writes Hugging Face `tokenizer.json` and OpenAI tiktoken vocabularies.
   always get the exact bytes.
 - **Safe writes:** `--output` is checked before any work starts. It must be a
   file in an existing directory and may not be one of the command's inputs.
-  Files are written atomically.
+  An existing file is refused unless `--force` is given (train, char-train,
+  import, export). Files are written atomically, and new files are owner-only
+  (mode 0600 on Unix); an existing file keeps its permissions.
 - **Every core by default:** training, batch encoding, and single-document
   encoding use all cores through Rayon (`--threads 0`, the default). This
   covers every pretokenizer (GPT-2 included) and character models, and the
@@ -179,14 +181,14 @@ single-document parallel mode, so there is no like-for-like comparison.
 # 1. Get the tiktoken vocabulary
 curl -LO https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken
 
-# 2. Convert it to MapleBPE and Hugging Face formats
+# 2. Convert it to a .kdl model
 cargo run -q --release -p tok-cli -- import --format tiktoken --pretokenizer cl100k \
     --input cl100k_base.tiktoken --output cl100k.kdl
-cargo run -q --release -p tok-cli -- export --format hf --model cl100k.kdl --output cl100k.json
 
-# 3. Run the benchmark on any UTF-8 text file (leave TOKENIZERS_PARALLELISM unset)
+# 3. Run the benchmark on any UTF-8 text file (leave TOKENIZERS_PARALLELISM unset).
+#    The Hugging Face tokenizer is built in memory from the .kdl model.
 cd bench
-cargo run --release -- ../cl100k.kdl ../cl100k_base.tiktoken ../cl100k.json corpus.txt 15
+cargo run --release -- ../cl100k.kdl ../cl100k_base.tiktoken corpus.txt 15
 ```
 
 The benchmark runs outside the main workspace and has its own lock file. It

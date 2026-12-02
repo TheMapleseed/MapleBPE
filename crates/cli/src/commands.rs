@@ -43,6 +43,7 @@ pub fn status(message: &str) {
 
 async fn train(args: TrainArgs) -> Result<(), Fail> {
     let TrainArgs {
+        force,
         vocab_size,
         output,
         specials,
@@ -53,7 +54,7 @@ async fn train(args: TrainArgs) -> Result<(), Fail> {
         threads,
         max_input_bytes,
     } = args;
-    check_output(&output, &files).await?;
+    check_output(&output, &files, force).await?;
     let text = read_corpus(&files, max_input_bytes).await?;
 
     let trained = blocking(move || {
@@ -77,6 +78,7 @@ async fn train(args: TrainArgs) -> Result<(), Fail> {
 
 async fn char_train(args: CharTrainArgs) -> Result<(), Fail> {
     let CharTrainArgs {
+        force,
         vocab_size,
         output,
         specials,
@@ -87,7 +89,7 @@ async fn char_train(args: CharTrainArgs) -> Result<(), Fail> {
         threads,
         max_input_bytes,
     } = args;
-    check_output(&output, &files).await?;
+    check_output(&output, &files, force).await?;
     let text = read_corpus(&files, max_input_bytes).await?;
 
     let model = blocking(move || {
@@ -363,7 +365,7 @@ async fn vocab(args: VocabArgs) -> Result<(), Fail> {
                     writeln!(out, "{id:>8}  {}", display_token(bytes))?;
                 }
             }
-            if !model.merges().is_empty() {
+            if args.all && !model.merges().is_empty() {
                 writeln!(out, "\n# merges")?;
                 for merge in model.merges() {
                     let bytes = model.token_bytes(merge.id).unwrap_or(&[]);
@@ -405,11 +407,12 @@ async fn vocab(args: VocabArgs) -> Result<(), Fail> {
 
 async fn import(args: ImportArgs) -> Result<(), Fail> {
     let ImportArgs {
+        force,
         format,
         input,
         output,
     } = args;
-    check_output(&output, std::slice::from_ref(&input)).await?;
+    check_output(&output, std::slice::from_ref(&input), force).await?;
     let text = tok_formats::read_model_file_async(&input).await?;
 
     let model = match format {
@@ -432,11 +435,12 @@ async fn import(args: ImportArgs) -> Result<(), Fail> {
 
 async fn export(args: ExportArgs) -> Result<(), Fail> {
     let ExportArgs {
+        force,
         format,
         model,
         output,
     } = args;
-    check_output(&output, std::slice::from_ref(&model)).await?;
+    check_output(&output, std::slice::from_ref(&model), force).await?;
     let loaded = load_model(&model).await?;
     let Loaded::Bpe(model) = loaded else {
         return Err(Fail::Failed(Error::Unsupported(
@@ -464,14 +468,15 @@ async fn export(args: ExportArgs) -> Result<(), Fail> {
 
 /// Check `output` before any expensive work: it must name a file (no trailing
 /// separator, not a directory) in an existing directory, and must not be the
-/// same file as any of `inputs`, which writing would destroy.
-async fn check_output(output: &Path, inputs: &[PathBuf]) -> Result<(), Fail> {
+/// same file as any of `inputs`, which writing would destroy. An existing file
+/// is replaced only when `force` is set.
+async fn check_output(output: &Path, inputs: &[PathBuf], force: bool) -> Result<(), Fail> {
     let output = output.to_path_buf();
     let inputs = inputs.to_vec();
-    blocking(move || check_output_now(&output, &inputs)).await
+    blocking(move || check_output_now(&output, &inputs, force)).await
 }
 
-fn check_output_now(output: &Path, inputs: &[PathBuf]) -> Result<(), Fail> {
+fn check_output_now(output: &Path, inputs: &[PathBuf], force: bool) -> Result<(), Fail> {
     let refuse = |reason: String| Err(Fail::Failed(Error::Unsupported(reason)));
     if ends_with_separator(output) {
         return refuse(format!(
@@ -495,6 +500,12 @@ fn check_output_now(output: &Path, inputs: &[PathBuf]) -> Result<(), Fail> {
                         input.display()
                     ));
                 }
+            }
+            if !force {
+                return refuse(format!(
+                    "--output {} already exists; pass --force to replace it",
+                    output.display()
+                ));
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -806,19 +817,26 @@ mod tests {
         std::fs::write(&input, "x").unwrap();
         let inputs = [input.clone()];
 
-        assert!(check_output_now(&dir.join("fresh.kdl"), &inputs).is_ok());
-        assert!(check_output_now(&input, &inputs).is_err());
-        assert!(check_output_now(&dir, &inputs).is_err());
+        assert!(check_output_now(&dir.join("fresh.kdl"), &inputs, false).is_ok());
+        assert!(check_output_now(&input, &inputs, false).is_err());
+        // Forcing never permits overwriting an input.
+        assert!(check_output_now(&input, &inputs, true).is_err());
+        assert!(check_output_now(&dir, &inputs, true).is_err());
         let mut trailing = dir.join("fresh").into_os_string();
         trailing.push("/");
-        assert!(check_output_now(std::path::Path::new(&trailing), &inputs).is_err());
-        assert!(check_output_now(&dir.join("missing/m.kdl"), &inputs).is_err());
+        assert!(check_output_now(std::path::Path::new(&trailing), &inputs, false).is_err());
+        assert!(check_output_now(&dir.join("missing/m.kdl"), &inputs, false).is_err());
+        // An existing output is refused unless --force is given.
+        let existing = dir.join("existing.kdl");
+        std::fs::write(&existing, "old").unwrap();
+        assert!(check_output_now(&existing, &inputs, false).is_err());
+        assert!(check_output_now(&existing, &inputs, true).is_ok());
         #[cfg(unix)]
         {
             let link = dir.join("link.txt");
             let _ = std::fs::remove_file(&link);
             std::os::unix::fs::symlink(&input, &link).unwrap();
-            assert!(check_output_now(&link, &inputs).is_err());
+            assert!(check_output_now(&link, &inputs, true).is_err());
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

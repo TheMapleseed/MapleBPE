@@ -53,8 +53,8 @@ Usage:
         --max-input-bytes <SIZE>  input size limit (default 1G)
 
   bpe vocab --model <model.kdl> [--all]
-      Describe a model. BPE models also list their merges. --all lists every
-      token too.
+      Describe a model. --all also lists every token, and for BPE models every
+      merge.
 
   bpe import --format <hf|tiktoken> --input <path> --output <model.kdl>
              [--pretokenizer <name>] [--special <text>=<id>]...
@@ -73,7 +73,8 @@ Pretokenizers: subword, superword, gpt2, cl100k.
 Vocabulary sizes count the byte tokens, special tokens, unknown token, and merges.
 Sizes are bytes, or a whole number followed by K, M, G, or T (powers of 1024).
 --output must name a file in an existing directory, and may not be one of
-the command's inputs.
+the command's inputs. An existing --output file is refused unless --force is
+given (train, char-train, import, export).
 ";
 
 /// A parsed command.
@@ -100,6 +101,8 @@ pub enum Command {
 /// Arguments of `train`.
 #[derive(Debug)]
 pub struct TrainArgs {
+    /// Replace the output file if it exists.
+    pub force: bool,
     /// Total vocabulary size.
     pub vocab_size: usize,
     /// Model file to write.
@@ -134,6 +137,8 @@ pub enum Unk {
 /// Arguments of `char-train`.
 #[derive(Debug)]
 pub struct CharTrainArgs {
+    /// Replace the output file if it exists.
+    pub force: bool,
     /// Total vocabulary size.
     pub vocab_size: usize,
     /// Model file to write.
@@ -242,6 +247,8 @@ pub enum ImportFormat {
 /// Arguments of `import`.
 #[derive(Debug)]
 pub struct ImportArgs {
+    /// Replace the output file if it exists.
+    pub force: bool,
     /// Source format.
     pub format: ImportFormat,
     /// Source file.
@@ -253,6 +260,8 @@ pub struct ImportArgs {
 /// Arguments of `export`.
 #[derive(Debug)]
 pub struct ExportArgs {
+    /// Replace the output file if it exists.
+    pub force: bool,
     /// Target format.
     pub format: Format,
     /// Model file.
@@ -561,7 +570,7 @@ fn parse_train(args: &[String]) -> Result<Command, Fail> {
             "threads",
             "max-input-bytes",
         ],
-        &["subword-only", "fold-spaces"],
+        &["subword-only", "fold-spaces", "force"],
     )?;
     if scanned.has("help") {
         return Ok(Command::Help);
@@ -579,6 +588,7 @@ fn parse_train(args: &[String]) -> Result<Command, Fail> {
         (false, None) => Transition::Modern,
     };
     Ok(Command::Train(TrainArgs {
+        force: scanned.has("force"),
         vocab_size,
         output,
         specials: non_empty_all(&scanned, "special")?,
@@ -603,7 +613,7 @@ fn parse_char_train(args: &[String]) -> Result<Command, Fail> {
             "threads",
             "max-input-bytes",
         ],
-        &["no-unk", "fold-spaces"],
+        &["no-unk", "fold-spaces", "force"],
     )?;
     if scanned.has("help") {
         return Ok(Command::Help);
@@ -621,6 +631,7 @@ fn parse_char_train(args: &[String]) -> Result<Command, Fail> {
         (false, None) => Unk::Default,
     };
     Ok(Command::CharTrain(CharTrainArgs {
+        force: scanned.has("force"),
         vocab_size,
         output: required_path(&scanned, "output")?,
         specials: non_empty_all(&scanned, "special")?,
@@ -709,7 +720,7 @@ fn parse_import(args: &[String]) -> Result<Command, Fail> {
     let scanned = scan(
         args,
         &["format", "input", "output", "pretokenizer", "special"],
-        &[],
+        &["force"],
     )?;
     if scanned.has("help") {
         return Ok(Command::Help);
@@ -751,6 +762,7 @@ fn parse_import(args: &[String]) -> Result<Command, Fail> {
         }
     };
     Ok(Command::Import(ImportArgs {
+        force: scanned.has("force"),
         format,
         input: required_path(&scanned, "input")?,
         output: required_path(&scanned, "output")?,
@@ -758,12 +770,13 @@ fn parse_import(args: &[String]) -> Result<Command, Fail> {
 }
 
 fn parse_export(args: &[String]) -> Result<Command, Fail> {
-    let scanned = scan(args, &["format", "model", "output"], &[])?;
+    let scanned = scan(args, &["format", "model", "output"], &["force"])?;
     if scanned.has("help") {
         return Ok(Command::Help);
     }
     scanned.reject_positionals()?;
     Ok(Command::Export(ExportArgs {
+        force: scanned.has("force"),
         format: parse_format(&scanned)?,
         model: required_path(&scanned, "model")?,
         output: required_path(&scanned, "output")?,

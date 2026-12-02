@@ -735,3 +735,80 @@ fn char_models_encode_in_parallel_like_sequentially() {
     assert_ok(&one);
     assert_eq!(all.stdout, one.stdout);
 }
+
+#[test]
+fn vocab_lists_merges_only_with_all() {
+    let dir = temp_dir("vocab-merges");
+    let model = train_small(&dir, &[]);
+
+    let brief = run(&["vocab", "--model", path_str(&model)]);
+    assert_ok(&brief);
+    assert!(!stdout(&brief).contains("# merges"), "{}", stdout(&brief));
+    assert!(!stdout(&brief).contains("# tokens"));
+
+    let full = run(&["vocab", "--model", path_str(&model), "--all"]);
+    assert_ok(&full);
+    assert!(stdout(&full).contains("# tokens"));
+    assert!(stdout(&full).contains("# merges"));
+}
+
+#[test]
+fn existing_outputs_need_force_to_be_replaced() {
+    let dir = temp_dir("force");
+    let model = train_small(&dir, &[]);
+    let before = std::fs::read(&model).unwrap();
+
+    let refused = run_with_stdin(
+        &["train", "--vocab-size", "280", "--output", path_str(&model)],
+        b"different text entirely",
+    );
+    assert!(!refused.status.success());
+    assert!(stderr(&refused).contains("--force"), "{}", stderr(&refused));
+    assert_eq!(std::fs::read(&model).unwrap(), before, "model was changed");
+
+    let forced = run_with_stdin(
+        &[
+            "train",
+            "--force",
+            "--vocab-size",
+            "280",
+            "--output",
+            path_str(&model),
+        ],
+        b"different text entirely",
+    );
+    assert_ok(&forced);
+    assert_ne!(std::fs::read(&model).unwrap(), before);
+}
+
+#[test]
+fn export_and_import_also_need_force() {
+    let dir = temp_dir("force-export");
+    let model = train_small(&dir, &[]);
+    let out = dir.join("out.json");
+    std::fs::write(&out, "existing").unwrap();
+
+    let refused = run(&[
+        "export",
+        "--format",
+        "hf",
+        "--model",
+        path_str(&model),
+        "--output",
+        path_str(&out),
+    ]);
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "existing");
+
+    assert_ok(&run(&[
+        "export",
+        "--force",
+        "--format",
+        "hf",
+        "--model",
+        path_str(&model),
+        "--output",
+        path_str(&out),
+    ]));
+    assert_ne!(std::fs::read_to_string(&out).unwrap(), "existing");
+}

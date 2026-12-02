@@ -86,3 +86,15 @@ todo-multithreaded "multithreaded default and Rayon scaling unlocked" {
         batch-vs-tiktoken-rs speedup="15.93x to 19.28x faster"
     }
 }
+
+todo-security-review "security review follow-ups from multithreading" {
+    status "done"
+    attempt id="bounded-thread-counts" status="kept" {
+        change "removed the per-count cached Rayon pools (sized_pool). An explicit thread count now runs at most that many workers at a time on the global pool via claim/bounded driver loops; threads == 0 still uses the global pool directly, so the default path is unchanged"
+        result "an unbounded pool cache could create up to 1024 pools of up to 1024 threads each when a long-running caller varies thread counts; now the OS thread total is fixed by the machine. clippy -D warnings clean, all workspace tests pass, scripts/evaluate.sh passes"
+    }
+    attempt id="thread-local-try-with" status="kept" {
+        change "WorkerGuard acquire and drop use LOCAL_WORKER.try_with instead of with, so a thread-local that is being torn down cannot panic (and abort) the process"
+        result "no behaviour change on live threads; clippy and tests clean"
+    }
+}

@@ -184,8 +184,12 @@ struct WorkerGuard {
 impl WorkerGuard {
     #[inline]
     fn acquire(model_id: u64) -> Self {
+        // `try_with` rather than `with`: thread-locals are inaccessible while
+        // the thread is being torn down, and a panic there would abort.
         let mut worker = LOCAL_WORKER
-            .with(Cell::take)
+            .try_with(Cell::take)
+            .ok()
+            .flatten()
             .unwrap_or_else(|| Box::new(BatchWorker::new()));
         worker.prepare(model_id);
         Self {
@@ -215,7 +219,9 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if let Some(mut worker) = self.worker.take() {
             worker.scratch.trim();
-            LOCAL_WORKER.with(|cell| {
+            // If the thread-local is already destroyed, `worker` is dropped
+            // with the closure instead of being returned to the cache.
+            let _ = LOCAL_WORKER.try_with(|cell| {
                 if cell.get_mut_or_keep_empty() {
                     cell.set(Some(worker));
                 }

@@ -6,15 +6,15 @@
 //!
 //! A thread count of `0` runs on Rayon's global pool, which has one worker per
 //! logical CPU, so every core the machine reports is used. An explicit count
-//! runs on a pool of exactly that size, built once and reused.
+//! runs at most that many workers at a time on the same global pool. No threads
+//! are created or cached per count, so the OS thread total is set by the machine,
+//! not by callers.
 
-use std::collections::HashMap;
 use std::num::NonZero;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use rayon::prelude::*;
-use rayon::{ThreadPool, ThreadPoolBuilder};
 
 use crate::limits::MAX_THREADS;
 
@@ -59,7 +59,16 @@ where
     if workers <= 1 || items.len() < 2 {
         return items.iter().map(f).collect();
     }
-    run_in_pool(threads, || items.par_iter().map(&f).collect())
+    if threads == 0 {
+        return items.par_iter().map(&f).collect();
+    }
+    bounded(workers, |next| {
+        let mut out = Vec::new();
+        while let Some(index) = claim(next, items.len()) {
+            out.push((index, f(&items[index])));
+        }
+        out
+    })
 }
 
 /// Apply `f` to every item across up to `threads` Rayon workers, giving each
@@ -79,7 +88,17 @@ where
         let mut state = init();
         return items.iter().map(|item| f(&mut state, item)).collect();
     }
-    run_in_pool(threads, || items.par_iter().map_init(&init, &f).collect())
+    if threads == 0 {
+        return items.par_iter().map_init(&init, &f).collect();
+    }
+    bounded(workers, |next| {
+        let mut state = init();
+        let mut out = Vec::new();
+        while let Some(index) = claim(next, items.len()) {
+            out.push((index, f(&mut state, &items[index])));
+        }
+        out
+    })
 }
 
 /// Smallest total element count worth copying in parallel in [`flatten_into`].
@@ -118,39 +137,49 @@ where
         slices.push((head, part.as_slice()));
         dest = tail;
     }
-    run_in_pool(threads, || {
+    if threads == 0 {
         slices
             .into_par_iter()
             .for_each(|(dst, src)| dst.copy_from_slice(src));
+        return;
+    }
+    // Group the copies so that at most `workers` groups run at once.
+    let per_group = slices.len().div_ceil(workers);
+    let mut groups = Vec::with_capacity(workers);
+    while !slices.is_empty() {
+        let at = slices.len().saturating_sub(per_group);
+        groups.push(slices.split_off(at));
+    }
+    groups.into_par_iter().for_each(|group| {
+        for (dst, src) in group {
+            dst.copy_from_slice(src);
+        }
     });
 }
 
-/// Run `job` on the global pool (`requested == 0`) or on a cached pool with
-/// exactly `requested` threads.
-fn run_in_pool<R: Send>(requested: usize, job: impl FnOnce() -> R + Send) -> R {
-    let size = requested.min(MAX_THREADS);
-    if size == 0 || size == rayon::current_num_threads() {
-        return job();
-    }
-    match sized_pool(size) {
-        Some(pool) => pool.install(job),
-        // Fall back to the global pool rather than panicking if the OS refuses
-        // to spawn threads under heavy resource pressure.
-        None => job(),
-    }
+/// Claim the next unprocessed index below `len`, or `None` when all are taken.
+fn claim(next: &AtomicUsize, len: usize) -> Option<usize> {
+    let index = next.fetch_add(1, Ordering::Relaxed);
+    (index < len).then_some(index)
 }
 
-/// A pool of exactly `size` threads, built on first use and then shared.
-fn sized_pool(size: usize) -> Option<Arc<ThreadPool>> {
-    static POOLS: OnceLock<Mutex<HashMap<usize, Arc<ThreadPool>>>> = OnceLock::new();
-    let pools = POOLS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = pools.lock().ok()?;
-    if let Some(pool) = guard.get(&size) {
-        return Some(Arc::clone(pool));
-    }
-    let pool = Arc::new(ThreadPoolBuilder::new().num_threads(size).build().ok()?);
-    guard.insert(size, Arc::clone(&pool));
-    Some(pool)
+/// Run `drivers` loops on the global pool, each pulling indices from a shared
+/// counter, and return their results in index order.
+///
+/// Only `drivers` loops exist, so at most that many items are in flight. Each
+/// index is claimed exactly once, and sorting by index makes the output
+/// independent of scheduling.
+fn bounded<R: Send>(
+    drivers: usize,
+    driver: impl Fn(&AtomicUsize) -> Vec<(usize, R)> + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let mut pairs: Vec<(usize, R)> = (0..drivers)
+        .into_par_iter()
+        .flat_map_iter(|_| driver(&next))
+        .collect();
+    pairs.sort_unstable_by_key(|(index, _)| *index);
+    pairs.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Split `text` into at most `parts` pieces, each ending just after a newline
@@ -341,6 +370,11 @@ mod tests {
         let mut out = vec![999u32; 100_000];
         flatten_into(&parts, 0, &mut out);
         assert_eq!(out, expected);
+        for threads in [2, 3, 7, 64] {
+            let mut bounded_out = vec![999u32; 100_000];
+            flatten_into(&parts, threads, &mut bounded_out);
+            assert_eq!(bounded_out, expected, "threads={threads}");
+        }
         flatten_into(&parts[..2], 1, &mut out);
         assert_eq!(out, (0..10_000).collect::<Vec<u32>>());
     }

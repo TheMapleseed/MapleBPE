@@ -1,15 +1,17 @@
 //! Pretokenizers: the split applied before any merge.
 //!
-//! Two splits are provided. Both are Unicode-aware: letters are `\p{L}`,
-//! numbers are `\p{N}`, and combining marks are `\p{M}`, so a mark stays
-//! attached to the letter it modifies.
+//! Every pretokenizer is Unicode-aware: letters are `\p{L}`, numbers are
+//! `\p{N}`, and combining marks are `\p{M}`, so a mark stays attached to the
+//! letter it modifies.
 //!
-//! * [`Pretokenizer::Subword`] is an o200k-style split. English contractions
-//!   match case-insensitively, and every digit is its own piece. No merge can
-//!   cross a word, number, punctuation run, or whitespace boundary.
-//! * [`Pretokenizer::Superword`] is the SuperBPE stage-2 split. It cuts out
-//!   only digits, punctuation runs, and newline runs. Letters and the spaces
-//!   between them stay in one piece, so merges may join words.
+//! * [`Pretokenizer::Subword`]: o200k-style. Contractions are case-insensitive
+//!   and every digit is its own piece. No merge crosses a word, number,
+//!   punctuation run, or whitespace boundary.
+//! * [`Pretokenizer::Superword`]: the SuperBPE stage-2 split. It cuts out only
+//!   digits, punctuation runs, and newline runs, so merges may join words.
+//! * [`Pretokenizer::Gpt2`]: the GPT-2 pattern, used by Hugging Face
+//!   `ByteLevel` pre-tokenizers.
+//! * [`Pretokenizer::Cl100k`]: the cl100k pattern used by tiktoken.
 //!
 //! Matches and the gaps between them cover the input exactly, so the pieces
 //! always concatenate back to the original text.
@@ -17,14 +19,13 @@
 use std::sync::OnceLock;
 
 use fancy_regex::Regex;
-
-use crate::error::Error;
+use tok_core::Error;
 
 const SUBWORD_PATTERN: &str = concat!(
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?",
     r"|\p{N}",
-    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*",
+    r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n/]*",
     r"|\s*[\r\n]+",
     r"|\s+(?!\S)",
     r"|\s+",
@@ -37,37 +38,65 @@ const SUPERWORD_PATTERN: &str = concat!(
     r"| +(?!\S)",
 );
 
-static SUBWORD_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
-static SUPERWORD_RE: OnceLock<Result<Regex, String>> = OnceLock::new();
+const GPT2_PATTERN: &str =
+    r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
-/// A named pretokenization rule. The name is what a model file records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+const CL100K_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+type Compiled = Result<Regex, String>;
+
+static SUBWORD_RE: OnceLock<Compiled> = OnceLock::new();
+static SUPERWORD_RE: OnceLock<Compiled> = OnceLock::new();
+static GPT2_RE: OnceLock<Compiled> = OnceLock::new();
+static CL100K_RE: OnceLock<Compiled> = OnceLock::new();
+
+/// A named pretokenization rule. The name is what model files record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pretokenizer {
-    /// Whole words, numbers digit by digit, and punctuation. Used for plain
-    /// BPE and for the first SuperBPE stage.
+    /// Whole words, numbers digit by digit, and punctuation.
     Subword,
-    /// Words may join across spaces. Used for the SuperBPE second stage and
-    /// for encoding models trained with it.
+    /// Words may join across spaces (SuperBPE stage 2).
     Superword,
+    /// The GPT-2 pattern.
+    Gpt2,
+    /// The cl100k pattern.
+    Cl100k,
 }
 
 impl Pretokenizer {
-    /// Name written to model files.
+    /// Every pretokenizer, in a fixed order.
+    pub const ALL: [Pretokenizer; 4] = [
+        Pretokenizer::Subword,
+        Pretokenizer::Superword,
+        Pretokenizer::Gpt2,
+        Pretokenizer::Cl100k,
+    ];
+
+    /// Name written to model files and accepted on the command line.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Pretokenizer::Subword => "subword",
             Pretokenizer::Superword => "superword",
+            Pretokenizer::Gpt2 => "gpt2",
+            Pretokenizer::Cl100k => "cl100k",
         }
     }
 
-    /// Look up a pretokenizer by the name stored in a model file.
+    /// Look up a pretokenizer by name.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "subword" => Some(Pretokenizer::Subword),
-            "superword" => Some(Pretokenizer::Superword),
-            _ => None,
+        Self::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+
+    /// The regular expression this pretokenizer splits with.
+    #[must_use]
+    pub const fn pattern(self) -> &'static str {
+        match self {
+            Pretokenizer::Subword => SUBWORD_PATTERN,
+            Pretokenizer::Superword => SUPERWORD_PATTERN,
+            Pretokenizer::Gpt2 => GPT2_PATTERN,
+            Pretokenizer::Cl100k => CL100K_PATTERN,
         }
     }
 
@@ -93,11 +122,13 @@ impl Pretokenizer {
     }
 
     fn regex(self) -> Result<&'static Regex, Error> {
-        let (slot, pattern) = match self {
-            Pretokenizer::Subword => (&SUBWORD_RE, SUBWORD_PATTERN),
-            Pretokenizer::Superword => (&SUPERWORD_RE, SUPERWORD_PATTERN),
+        let slot = match self {
+            Pretokenizer::Subword => &SUBWORD_RE,
+            Pretokenizer::Superword => &SUPERWORD_RE,
+            Pretokenizer::Gpt2 => &GPT2_RE,
+            Pretokenizer::Cl100k => &CL100K_RE,
         };
-        slot.get_or_init(|| Regex::new(pattern).map_err(|err| err.to_string()))
+        slot.get_or_init(|| Regex::new(self.pattern()).map_err(|err| err.to_string()))
             .as_ref()
             .map_err(|message| Error::Pretokenize(message.clone()))
     }
@@ -110,7 +141,7 @@ pub fn pretokenize(text: &str) -> Result<Vec<&str>, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::Pretokenizer::{Subword, Superword};
+    use super::Pretokenizer::{Cl100k, Gpt2, Subword, Superword};
     use super::{Pretokenizer, pretokenize};
 
     fn expect(kind: Pretokenizer, text: &str, pieces: &[&str]) {
@@ -120,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn subword_split_keeps_words_whole_and_digits_apart() {
+    fn subword_keeps_words_whole_and_digits_apart() {
         expect(Subword, "", &[]);
         expect(Subword, "hello", &["hello"]);
         expect(Subword, "hello world", &["hello", " world"]);
@@ -152,13 +183,21 @@ mod tests {
     }
 
     #[test]
-    fn superword_split_lets_words_and_spaces_stay_together() {
+    fn superword_lets_words_and_spaces_stay_together() {
         expect(Superword, "hello world", &["hello world"]);
         expect(Superword, "hello, world!", &["hello", ",", " world", "!"]);
         expect(Superword, "it's fine", &["it's fine"]);
         expect(Superword, "123", &["1", "2", "3"]);
         expect(Superword, "a\nb", &["a", "\n", "b"]);
         expect(Superword, "end ", &["end", " "]);
+    }
+
+    #[test]
+    fn gpt2_and_cl100k_follow_their_published_patterns() {
+        expect(Gpt2, "Hello world", &["Hello", " world"]);
+        expect(Gpt2, "don't", &["don", "'t"]);
+        expect(Cl100k, "1234", &["123", "4"]);
+        expect(Cl100k, "hello world", &["hello", " world"]);
     }
 
     #[test]
@@ -169,7 +208,7 @@ mod tests {
 
     #[test]
     fn names_round_trip() {
-        for kind in [Subword, Superword] {
+        for kind in Pretokenizer::ALL {
             assert_eq!(Pretokenizer::from_name(kind.name()), Some(kind));
         }
         assert_eq!(Pretokenizer::from_name("regex-from-file"), None);

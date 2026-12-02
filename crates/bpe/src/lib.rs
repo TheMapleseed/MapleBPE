@@ -6,14 +6,15 @@
 //!
 //! Training follows SuperBPE (Liu et al., 2025). Subwords are learned first,
 //! with merges kept inside words. The last 10% of the vocabulary is then
-//! learned as superwords, which may span up to four words. The recommended
-//! [`Config::new`] uses this schedule. [`Transition::Never`] gives plain BPE.
+//! learned as superwords, which may span up to [`MAX_SUPERWORD_WORDS`] words.
+//! The recommended [`Config::new`] uses this schedule.
+//! [`Transition::Never`] gives plain BPE.
 //!
-//! Models are written as KDL. Byte tokens are not stored; a merge's bytes are
-//! the concatenation of the two tokens it joins, and that is checked on load.
+//! Training and batch encoding use multiple threads, and results do not
+//! depend on the thread count.
 //!
 //! ```
-//! use bpe::Bpe;
+//! use tok_bpe::{Bpe, Tokenizer};
 //!
 //! let model = Bpe::train("ab ab ab", 260, &[]).unwrap();
 //! let ids = model.encode("ab").unwrap();
@@ -23,18 +24,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-mod error;
-mod limits;
+mod merge;
 mod model;
-mod persist;
 mod pretokenize;
 mod train;
 
-pub use error::Error;
-pub use limits::{
-    BYTE_VOCAB, MAX_MODEL_FILE_BYTES, MAX_SPECIAL_TOKENS, MAX_SUPERWORD_WORDS, MAX_TOKEN_BYTES,
-    MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE,
-};
-pub use model::Bpe;
+pub use model::{Bpe, Merge, Parts};
 pub use pretokenize::{Pretokenizer, pretokenize};
-pub use train::{Config, StopReason, Training, Transition};
+pub use tok_core::Tokenizer;
+pub use train::{Config, MAX_SUPERWORD_WORDS, StopReason, Training, Transition};

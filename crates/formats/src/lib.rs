@@ -1,0 +1,98 @@
+//! Reading and writing tokenizers.
+//!
+//! * KDL model files, this workspace's own format: [`bpe_to_kdl`],
+//!   [`char_to_kdl`], and [`load`]. KDL is preferred over JSON and YAML.
+//! * Hugging Face `tokenizer.json` for byte-level BPE: [`hf`].
+//! * tiktoken vocabulary files: [`tiktoken`].
+//!
+//! Every reader validates what it reads and refuses anything it cannot
+//! reproduce exactly. Every file read is size-limited, and every write goes
+//! through a temporary file and a rename.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::path::Path;
+
+use tok_bpe::Bpe;
+use tok_char::CharTokenizer;
+use tok_core::Error;
+
+mod base64;
+mod bytelevel;
+mod file;
+mod kdl;
+mod model_kdl;
+
+pub mod hf;
+pub mod tiktoken;
+
+pub use file::{atomic_write, read_limited, read_model_file};
+pub use model_kdl::{
+    BPE_VERSION, CHAR_VERSION, bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl,
+};
+
+/// A tokenizer loaded from a model file of either kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Loaded {
+    /// A byte-level BPE model.
+    Bpe(Box<Bpe>),
+    /// A character-level model.
+    Char(CharTokenizer),
+}
+
+/// Read a model file of either kind.
+pub fn load(path: impl AsRef<Path>) -> Result<Loaded, Error> {
+    let text = read_model_file(path.as_ref())?;
+    model_kdl::load(&text)
+}
+
+/// Write a BPE model to `path` as KDL.
+pub fn save_bpe(path: impl AsRef<Path>, model: &Bpe) -> Result<(), Error> {
+    atomic_write(path.as_ref(), &bpe_to_kdl(model))
+}
+
+/// Write a character-level model to `path` as KDL.
+pub fn save_char(path: impl AsRef<Path>, model: &CharTokenizer) -> Result<(), Error> {
+    atomic_write(path.as_ref(), &char_to_kdl(model))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Loaded, load, save_bpe};
+    use std::path::PathBuf;
+    use tok_bpe::{Bpe, Tokenizer};
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/format-tests")
+            .join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn save_then_load_round_trips_through_disk() {
+        let dir = scratch("save-load");
+        let path = dir.join("model.kdl");
+        let model = Bpe::train("red red red blue", 300, &["<e>"]).unwrap();
+        save_bpe(&path, &model).unwrap();
+        let Loaded::Bpe(loaded) = load(&path).unwrap() else {
+            panic!("expected a BPE model");
+        };
+        assert_eq!(*loaded, model);
+        assert_eq!(loaded.encode("red").unwrap(), model.encode("red").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_files_are_refused_before_loading() {
+        let dir = scratch("oversized");
+        let path = dir.join("big.kdl");
+        std::fs::write(&path, vec![b' '; 4096]).unwrap();
+        let limited = super::read_limited(&path, 1024);
+        assert!(limited.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

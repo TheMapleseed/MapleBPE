@@ -1,0 +1,15 @@
+[package]
+name = "tok-bpe"
+description = "Byte-level BPE with SuperBPE training, parallel training and batch encoding"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+tok-core.workspace = true
+fancy-regex.workspace = true
+
+[lints]
+workspace = true

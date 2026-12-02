@@ -1,0 +1,768 @@
+//! KDL model files for byte-level BPE and character-level tokenizers.
+//!
+//! BPE, version 3:
+//!
+//! ```kdl
+//! bpe version=3 {
+//!     pretokenizer "subword"
+//!     security hidden="reject" parse-specials=0
+//!     byte-ids { byte value=0 id=0 }        // only when not the identity
+//!     specials { special "<|endoftext|>" id=256 }
+//!     merges { merge left=97 right=98 id=257 }
+//! }
+//! ```
+//!
+//! Each merged token's bytes are the concatenation of its parents, so they
+//! are derived on load rather than stored. Version 2 files, which have no
+//! `security` node, load with secure defaults.
+//!
+//! Character-level, version 1:
+//!
+//! ```kdl
+//! char-model version=1 {
+//!     security hidden="reject" parse-specials=0
+//!     unk id=0 "<unk>"
+//!     specials { special "<s>" id=1 }
+//!     characters { character id=2 code=97 }
+//! }
+//! ```
+//!
+//! The pretokenizer is one of a fixed set of names. A model file cannot
+//! supply its own regular expression.
+
+use tok_bpe::{Bpe, Merge, Parts as BpeParts, Pretokenizer};
+use tok_char::{CharTokenizer, Parts as CharParts};
+use tok_core::limits::{BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_VOCAB_SIZE};
+use tok_core::{Error, HiddenPolicy, Security, SpecialToken};
+
+use crate::Loaded;
+use crate::kdl::{Node, Value, Writer, parse_document, quoted};
+
+/// Format version written for BPE models.
+pub const BPE_VERSION: u32 = 3;
+/// Format version written for character models.
+pub const CHAR_VERSION: u32 = 1;
+
+/// Serialize a BPE model.
+#[must_use]
+pub fn bpe_to_kdl(model: &Bpe) -> String {
+    let mut w = Writer::new();
+    w.comment("Byte-level BPE model");
+    w.open(&format!("bpe version={BPE_VERSION}"));
+    w.line(&format!(
+        "pretokenizer {}",
+        quoted(model.pretokenizer().name())
+    ));
+    write_security(
+        &mut w,
+        model.security().hidden,
+        model.security().parse_specials,
+    );
+
+    let byte_ids = model.byte_ids();
+    let identity = byte_ids
+        .iter()
+        .enumerate()
+        .all(|(byte, &id)| id as usize == byte);
+    if !identity {
+        w.open("byte-ids");
+        for (byte, id) in byte_ids.iter().enumerate() {
+            w.line(&format!("byte value={byte} id={id}"));
+        }
+        w.close();
+    }
+
+    w.open("specials");
+    for special in model.special_tokens() {
+        w.line(&format!(
+            "special {} id={}",
+            quoted(&special.content),
+            special.id
+        ));
+    }
+    w.close();
+
+    w.open("merges");
+    for merge in model.merges() {
+        w.line(&format!(
+            "merge left={} right={} id={}",
+            merge.left, merge.right, merge.id
+        ));
+    }
+    w.close();
+    w.close();
+    w.finish()
+}
+
+/// Serialize a character-level model.
+#[must_use]
+pub fn char_to_kdl(model: &CharTokenizer) -> String {
+    let mut w = Writer::new();
+    w.comment("Character-level model");
+    w.open(&format!("char-model version={CHAR_VERSION}"));
+    let security = model.security();
+    write_security(&mut w, security.hidden, security.parse_specials);
+    if let (Some(id), Some(text)) = (model.unk_id(), model.unk_text()) {
+        w.line(&format!("unk id={id} {}", quoted(text)));
+    }
+
+    w.open("specials");
+    for special in model.special_tokens() {
+        w.line(&format!(
+            "special {} id={}",
+            quoted(&special.content),
+            special.id
+        ));
+    }
+    w.close();
+
+    w.open("characters");
+    for (id, ch) in model.characters() {
+        w.line(&format!("character id={id} code={}", u32::from(ch)));
+    }
+    w.close();
+    w.close();
+    w.finish()
+}
+
+/// Read a model of either kind from KDL text.
+pub fn load(text: &str) -> Result<Loaded, Error> {
+    let root = parse_document(text)?;
+    match root.name.as_str() {
+        "bpe" => compile_bpe(&root).map(|model| Loaded::Bpe(Box::new(model))),
+        "char-model" => compile_char(&root).map(Loaded::Char),
+        other => Err(Error::Model(format!(
+            "unknown model root `{other}`; expected `bpe` or `char-model`"
+        ))),
+    }
+}
+
+/// Read a BPE model from KDL text.
+pub fn bpe_from_kdl(text: &str) -> Result<Bpe, Error> {
+    match load(text)? {
+        Loaded::Bpe(model) => Ok(*model),
+        Loaded::Char(_) => Err(Error::Model("expected a `bpe` model".to_owned())),
+    }
+}
+
+/// Read a character-level model from KDL text.
+pub fn char_from_kdl(text: &str) -> Result<CharTokenizer, Error> {
+    match load(text)? {
+        Loaded::Char(model) => Ok(model),
+        Loaded::Bpe(_) => Err(Error::Model("expected a `char-model` model".to_owned())),
+    }
+}
+
+fn write_security(w: &mut Writer, hidden: HiddenPolicy, parse_specials: bool) {
+    w.line(&format!(
+        "security hidden={} parse-specials={}",
+        quoted(hidden.name()),
+        u8::from(parse_specials)
+    ));
+}
+
+fn compile_bpe(root: &Node) -> Result<Bpe, Error> {
+    expect_bare_root(root, "bpe")?;
+    only_props(root, &["version"])?;
+    let version = prop_u32(root, "version")?;
+    match version {
+        2 | BPE_VERSION => {}
+        1 => {
+            return Err(Error::Model(
+                "version 1 models do not record a pretokenizer; retrain the model".to_owned(),
+            ));
+        }
+        other => {
+            return Err(Error::Model(format!(
+                "unsupported bpe model version {other}"
+            )));
+        }
+    }
+
+    let mut pretokenizer = None;
+    let mut security = None;
+    let mut byte_ids_node = None;
+    let mut specials_node = None;
+    let mut merges_node = None;
+    for child in &root.children {
+        match child.name.as_str() {
+            "pretokenizer" => assign_once(&mut pretokenizer, child, "pretokenizer")?,
+            "security" if version >= BPE_VERSION => assign_once(&mut security, child, "security")?,
+            "byte-ids" if version >= BPE_VERSION => {
+                assign_once(&mut byte_ids_node, child, "byte-ids")?;
+            }
+            "specials" => assign_once(&mut specials_node, child, "specials")?,
+            "merges" => assign_once(&mut merges_node, child, "merges")?,
+            other => {
+                return Err(Error::Model(format!("unexpected node `{other}` in `bpe`")));
+            }
+        }
+    }
+    let pretokenizer = parse_pretokenizer(require(pretokenizer, "pretokenizer", "bpe")?)?;
+    let security = match security {
+        Some(node) => parse_security(node)?,
+        None => Security::default(),
+    };
+    let specials_node = require(specials_node, "specials", "bpe")?;
+    let merges_node = require(merges_node, "merges", "bpe")?;
+    reject_leaf_extras(specials_node)?;
+    reject_leaf_extras(merges_node)?;
+
+    let byte_ids = match byte_ids_node {
+        Some(node) => parse_byte_ids(node)?,
+        None => identity_byte_ids(),
+    };
+
+    let mut specials = Vec::with_capacity(specials_node.children.len());
+    for child in &specials_node.children {
+        specials.push(parse_special(child)?);
+    }
+    if specials.len() > MAX_SPECIAL_TOKENS {
+        return Err(Error::Model(format!(
+            "{} special tokens; the maximum is {MAX_SPECIAL_TOKENS}",
+            specials.len()
+        )));
+    }
+
+    let mut merges = Vec::with_capacity(merges_node.children.len());
+    for child in &merges_node.children {
+        merges.push(parse_merge(child)?);
+    }
+
+    // Base tokens are the bytes and specials. Merged tokens are derived from
+    // them, so the file never has to state their bytes.
+    let mut base: Vec<Option<Vec<u8>>> = Vec::new();
+    let place = |base: &mut Vec<Option<Vec<u8>>>, id: u32, bytes: Vec<u8>| -> Result<(), Error> {
+        let slot = id as usize;
+        if base.len() <= slot {
+            base.resize(slot + 1, None);
+        }
+        if base[slot].is_some() {
+            return Err(Error::Model(format!("token id {id} is used twice")));
+        }
+        base[slot] = Some(bytes);
+        Ok(())
+    };
+    for (byte, &id) in byte_ids.iter().enumerate() {
+        place(&mut base, id, vec![byte as u8])?;
+    }
+    for special in &specials {
+        place(&mut base, special.id, special.content.as_bytes().to_vec())?;
+    }
+    let tokens = Bpe::derive_tokens(base, &merges)?;
+
+    Bpe::from_parts(BpeParts {
+        tokens,
+        byte_ids,
+        specials,
+        merges,
+        pretokenizer,
+        security,
+    })
+}
+
+fn compile_char(root: &Node) -> Result<CharTokenizer, Error> {
+    expect_bare_root(root, "char-model")?;
+    only_props(root, &["version"])?;
+    let version = prop_u32(root, "version")?;
+    if version != CHAR_VERSION {
+        return Err(Error::Model(format!(
+            "unsupported char-model version {version}"
+        )));
+    }
+
+    let mut security = None;
+    let mut unk_node = None;
+    let mut specials_node = None;
+    let mut characters_node = None;
+    for child in &root.children {
+        match child.name.as_str() {
+            "security" => assign_once(&mut security, child, "security")?,
+            "unk" => assign_once(&mut unk_node, child, "unk")?,
+            "specials" => assign_once(&mut specials_node, child, "specials")?,
+            "characters" => assign_once(&mut characters_node, child, "characters")?,
+            other => {
+                return Err(Error::Model(format!(
+                    "unexpected node `{other}` in `char-model`"
+                )));
+            }
+        }
+    }
+    let security = match security {
+        Some(node) => parse_security(node)?,
+        None => Security::default(),
+    };
+    let specials_node = require(specials_node, "specials", "char-model")?;
+    let characters_node = require(characters_node, "characters", "char-model")?;
+    reject_leaf_extras(specials_node)?;
+    reject_leaf_extras(characters_node)?;
+
+    let unk = match unk_node {
+        Some(node) => {
+            only_props(node, &["id"])?;
+            if !node.children.is_empty() || node.args.len() != 1 {
+                return Err(Error::Model(
+                    "`unk` takes one string argument and an id".to_owned(),
+                ));
+            }
+            let content = string_arg(&node.args[0], "unk")?;
+            Some(SpecialToken {
+                id: checked_id(prop_u32(node, "id")?)?,
+                content,
+            })
+        }
+        None => None,
+    };
+
+    let mut specials = Vec::with_capacity(specials_node.children.len());
+    for child in &specials_node.children {
+        specials.push(parse_special(child)?);
+    }
+
+    let mut chars = Vec::with_capacity(characters_node.children.len());
+    for child in &characters_node.children {
+        if child.name != "character" {
+            return Err(Error::Model(format!(
+                "expected `character`, found `{}`",
+                child.name
+            )));
+        }
+        if !child.args.is_empty() || !child.children.is_empty() {
+            return Err(Error::Model(
+                "`character` takes only id and code properties".to_owned(),
+            ));
+        }
+        only_props(child, &["id", "code"])?;
+        let id = checked_id(prop_u32(child, "id")?)?;
+        let code = prop_u32(child, "code")?;
+        let ch = char::from_u32(code).ok_or_else(|| {
+            Error::Model(format!(
+                "character code {code} is not a Unicode scalar value"
+            ))
+        })?;
+        chars.push((id, ch));
+    }
+
+    CharTokenizer::from_parts(CharParts {
+        chars,
+        specials,
+        unk,
+        security,
+    })
+}
+
+fn identity_byte_ids() -> [u32; BYTE_VOCAB] {
+    let mut ids = [0u32; BYTE_VOCAB];
+    for (byte, slot) in ids.iter_mut().enumerate() {
+        *slot = byte as u32;
+    }
+    ids
+}
+
+fn parse_byte_ids(node: &Node) -> Result<[u32; BYTE_VOCAB], Error> {
+    reject_leaf_extras(node)?;
+    let mut ids: [Option<u32>; BYTE_VOCAB] = [None; BYTE_VOCAB];
+    for child in &node.children {
+        if child.name != "byte" {
+            return Err(Error::Model(format!(
+                "expected `byte`, found `{}`",
+                child.name
+            )));
+        }
+        if !child.args.is_empty() || !child.children.is_empty() {
+            return Err(Error::Model(
+                "`byte` takes only value and id properties".to_owned(),
+            ));
+        }
+        only_props(child, &["value", "id"])?;
+        let value = prop_u32(child, "value")?;
+        let byte = usize::try_from(value)
+            .ok()
+            .filter(|&b| b < BYTE_VOCAB)
+            .ok_or_else(|| Error::Model(format!("byte value {value} is out of range")))?;
+        if ids[byte].is_some() {
+            return Err(Error::Model(format!("byte {byte} is listed twice")));
+        }
+        ids[byte] = Some(checked_id(prop_u32(child, "id")?)?);
+    }
+    let mut out = [0u32; BYTE_VOCAB];
+    for (byte, slot) in ids.iter().enumerate() {
+        out[byte] = slot.ok_or_else(|| Error::Model(format!("byte {byte} is missing")))?;
+    }
+    Ok(out)
+}
+
+fn parse_special(child: &Node) -> Result<SpecialToken, Error> {
+    if child.name != "special" {
+        return Err(Error::Model(format!(
+            "expected `special`, found `{}`",
+            child.name
+        )));
+    }
+    if !child.children.is_empty() {
+        return Err(Error::Model("`special` cannot contain children".to_owned()));
+    }
+    only_props(child, &["id"])?;
+    if child.args.len() != 1 {
+        return Err(Error::Model(
+            "`special` needs exactly one string argument".to_owned(),
+        ));
+    }
+    let content = string_arg(&child.args[0], "special")?;
+    Ok(SpecialToken {
+        id: checked_id(prop_u32(child, "id")?)?,
+        content,
+    })
+}
+
+fn parse_merge(child: &Node) -> Result<Merge, Error> {
+    if child.name != "merge" {
+        return Err(Error::Model(format!(
+            "expected `merge`, found `{}`",
+            child.name
+        )));
+    }
+    if !child.args.is_empty() || !child.children.is_empty() {
+        return Err(Error::Model(
+            "`merge` takes only left, right, and id properties".to_owned(),
+        ));
+    }
+    only_props(child, &["left", "right", "id"])?;
+    Ok(Merge {
+        left: checked_id(prop_u32(child, "left")?)?,
+        right: checked_id(prop_u32(child, "right")?)?,
+        id: checked_id(prop_u32(child, "id")?)?,
+    })
+}
+
+fn parse_pretokenizer(node: &Node) -> Result<Pretokenizer, Error> {
+    if !node.props.is_empty() || !node.children.is_empty() || node.args.len() != 1 {
+        return Err(Error::Model(
+            "`pretokenizer` takes exactly one string argument".to_owned(),
+        ));
+    }
+    let name = string_arg(&node.args[0], "pretokenizer")?;
+    Pretokenizer::from_name(&name)
+        .ok_or_else(|| Error::Model(format!("unknown pretokenizer {name:?}")))
+}
+
+fn parse_security(node: &Node) -> Result<Security, Error> {
+    if !node.args.is_empty() || !node.children.is_empty() {
+        return Err(Error::Model(
+            "`security` takes only hidden and parse-specials properties".to_owned(),
+        ));
+    }
+    only_props(node, &["hidden", "parse-specials"])?;
+    let hidden = match prop(node, "hidden")? {
+        None => HiddenPolicy::Reject,
+        Some(Value::String(name)) => HiddenPolicy::from_name(name).ok_or_else(|| {
+            Error::Model(format!(
+                "unknown hidden-character policy {name:?}; use reject, strip, or allow"
+            ))
+        })?,
+        Some(Value::Int(_)) => {
+            return Err(Error::Model("`hidden` must be a string".to_owned()));
+        }
+    };
+    let parse_specials = match prop(node, "parse-specials")? {
+        None | Some(Value::Int(0)) => false,
+        Some(Value::Int(1)) => true,
+        Some(_) => {
+            return Err(Error::Model("`parse-specials` must be 0 or 1".to_owned()));
+        }
+    };
+    Ok(Security {
+        hidden,
+        parse_specials,
+    })
+}
+
+fn expect_bare_root(root: &Node, name: &str) -> Result<(), Error> {
+    if root.name != name {
+        return Err(Error::Model(format!(
+            "root node must be `{name}`, found `{}`",
+            root.name
+        )));
+    }
+    if !root.args.is_empty() {
+        return Err(Error::Model(format!("`{name}` takes no arguments")));
+    }
+    Ok(())
+}
+
+fn checked_id(id: u32) -> Result<u32, Error> {
+    if id as usize >= MAX_VOCAB_SIZE {
+        return Err(Error::Model(format!(
+            "token id {id} is above the maximum {}",
+            MAX_VOCAB_SIZE - 1
+        )));
+    }
+    Ok(id)
+}
+
+fn string_arg(value: &Value, what: &str) -> Result<String, Error> {
+    match value {
+        Value::String(text) if !text.is_empty() => Ok(text.clone()),
+        Value::String(_) => Err(Error::Model(format!("`{what}` must not be empty"))),
+        Value::Int(_) => Err(Error::Model(format!("`{what}` needs a string argument"))),
+    }
+}
+
+fn assign_once<'a>(slot: &mut Option<&'a Node>, node: &'a Node, name: &str) -> Result<(), Error> {
+    if slot.is_some() {
+        return Err(Error::Model(format!("duplicate `{name}` node")));
+    }
+    *slot = Some(node);
+    Ok(())
+}
+
+fn require<'a>(node: Option<&'a Node>, name: &str, parent: &str) -> Result<&'a Node, Error> {
+    node.ok_or_else(|| Error::Model(format!("`{parent}` is missing `{name}`")))
+}
+
+fn reject_leaf_extras(node: &Node) -> Result<(), Error> {
+    if !node.args.is_empty() || !node.props.is_empty() {
+        return Err(Error::Model(format!(
+            "`{}` takes no arguments or properties",
+            node.name
+        )));
+    }
+    Ok(())
+}
+
+fn only_props(node: &Node, allowed: &[&str]) -> Result<(), Error> {
+    for (name, _) in &node.props {
+        if !allowed.contains(&name.as_str()) {
+            return Err(Error::Model(format!(
+                "unexpected property `{name}` on `{}`",
+                node.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn prop<'a>(node: &'a Node, name: &str) -> Result<Option<&'a Value>, Error> {
+    let mut found = None;
+    for (key, value) in &node.props {
+        if key == name {
+            if found.is_some() {
+                return Err(Error::Model(format!(
+                    "duplicate property `{name}` on `{}`",
+                    node.name
+                )));
+            }
+            found = Some(value);
+        }
+    }
+    Ok(found)
+}
+
+fn prop_u32(node: &Node, name: &str) -> Result<u32, Error> {
+    match prop(node, name)? {
+        Some(Value::Int(number)) => Ok(*number),
+        Some(Value::String(_)) => Err(Error::Model(format!(
+            "property `{name}` on `{}` must be an integer",
+            node.name
+        ))),
+        None => Err(Error::Model(format!(
+            "missing property `{name}` on `{}`",
+            node.name
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl};
+    use tok_bpe::{Bpe, Tokenizer};
+    use tok_char::{CharTokenizer, Config};
+    use tok_core::{HiddenPolicy, Security};
+
+    #[test]
+    fn bpe_round_trip_preserves_the_model() {
+        let special = "say \"hi\"\\\n\t";
+        let model = Bpe::train("ab ab ab\nac", 280, &[special, "<e>"]).unwrap();
+        let restored = bpe_from_kdl(&bpe_to_kdl(&model)).unwrap();
+        assert_eq!(model, restored);
+        let text = "ab <e> ab";
+        assert_eq!(restored.encode(text).unwrap(), model.encode(text).unwrap());
+    }
+
+    #[test]
+    fn round_trip_keeps_pretokenizer_and_security() {
+        let text = "the cat sat on the mat and the dog sat too ".repeat(20);
+        let model = Bpe::train(&text, 500, &[]).unwrap();
+        let kdl = bpe_to_kdl(&model);
+        assert!(kdl.contains("pretokenizer \"superword\""));
+        assert!(kdl.contains("security hidden=\"reject\" parse-specials=0"));
+        let restored = bpe_from_kdl(&kdl).unwrap();
+        assert_eq!(restored.pretokenizer(), tok_bpe::Pretokenizer::Superword);
+        assert_eq!(restored.security(), Security::default());
+    }
+
+    #[test]
+    fn version_two_files_load_with_secure_defaults() {
+        let text = r#"
+            bpe version=2 {
+                pretokenizer "subword"
+                specials { special "<e>" id=256 }
+                merges { merge left=97 right=98 id=257 }
+            }
+        "#;
+        let model = bpe_from_kdl(text).unwrap();
+        assert_eq!(model.security(), Security::default());
+        // Specials are literal by default, so `<e>` encodes as its bytes.
+        assert_eq!(model.encode("ab<e>").unwrap(), vec![257, 60, 101, 62]);
+        assert_eq!(model.encode_with_specials("ab<e>").unwrap(), vec![257, 256]);
+        assert_eq!(model.token_bytes(257), Some(&b"ab"[..]));
+    }
+
+    #[test]
+    fn hand_written_merges_must_chain_correctly() {
+        let text = r#"
+            bpe version=3 {
+                pretokenizer "subword"
+                security hidden="reject" parse-specials=0
+                specials { }
+                merges {
+                    merge left=97 right=97 id=256
+                    merge left=256 right=256 id=257
+                }
+            }
+        "#;
+        let model = bpe_from_kdl(text).unwrap();
+        assert_eq!(model.token_bytes(257), Some(&b"aaaa"[..]));
+
+        // A merge that uses a token nothing defines is rejected.
+        let broken = text.replace("left=256 right=256", "left=300 right=256");
+        assert!(bpe_from_kdl(&broken).is_err());
+    }
+
+    #[test]
+    fn specials_are_atomic_and_the_longest_match_wins() {
+        let text = r#"
+            bpe version=3 {
+                pretokenizer "subword"
+                security hidden="reject" parse-specials=1
+                specials {
+                    special "<|e|>" id=256
+                    special "<|e|>extra" id=257
+                }
+                merges { merge left=97 right=98 id=258 }
+            }
+        "#;
+        let model = bpe_from_kdl(text).unwrap();
+        assert_eq!(model.encode("ab<|e|>ab").unwrap(), vec![258, 256, 258]);
+        assert_eq!(model.encode("<|e|>extra").unwrap(), vec![257]);
+    }
+
+    #[test]
+    fn non_identity_byte_ids_round_trip() {
+        // Byte 0 gets id 255 and byte 255 gets id 0, as a vocabulary with a
+        // different layout would have. Each byte's token sits at its own id.
+        let mut byte_ids = [0u32; 256];
+        for (byte, slot) in byte_ids.iter_mut().enumerate() {
+            *slot = byte as u32;
+        }
+        byte_ids.swap(0, 255);
+        let mut tokens: Vec<Option<Vec<u8>>> = vec![None; 256];
+        for (byte, &id) in byte_ids.iter().enumerate() {
+            tokens[id as usize] = Some(vec![byte as u8]);
+        }
+        let model = Bpe::from_parts(tok_bpe::Parts {
+            tokens,
+            byte_ids,
+            specials: vec![],
+            merges: vec![],
+            pretokenizer: tok_bpe::Pretokenizer::Subword,
+            security: Security::default(),
+        })
+        .unwrap();
+        let kdl = bpe_to_kdl(&model);
+        assert!(kdl.contains("byte-ids"));
+        let restored = bpe_from_kdl(&kdl).unwrap();
+        assert_eq!(restored, model);
+        assert_eq!(restored.byte_id(0), 255);
+    }
+
+    #[test]
+    fn huge_ids_are_rejected_before_allocation() {
+        let text = r#"
+            bpe version=3 {
+                pretokenizer "subword"
+                specials { special "<e>" id=4000000000 }
+                merges { }
+            }
+        "#;
+        assert!(bpe_from_kdl(text).is_err());
+    }
+
+    #[test]
+    fn unknown_pretokenizer_and_old_versions_are_rejected() {
+        let unknown =
+            "bpe version=3 {\n pretokenizer \"regex-from-file\"\n specials { }\n merges { }\n}\n";
+        assert!(
+            bpe_from_kdl(unknown)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown pretokenizer")
+        );
+        let v1 = "bpe version=1 {\n specials { }\n merges { }\n}\n";
+        assert!(
+            bpe_from_kdl(v1)
+                .unwrap_err()
+                .to_string()
+                .contains("retrain")
+        );
+        let v9 = "bpe version=9 {\n pretokenizer \"subword\"\n specials { }\n merges { }\n}\n";
+        assert!(bpe_from_kdl(v9).is_err());
+    }
+
+    #[test]
+    fn char_round_trip_preserves_the_model() {
+        let config = Config {
+            hidden: HiddenPolicy::Strip,
+            ..Config::new(40, &["<s>"])
+        };
+        let model = CharTokenizer::train("hello world, héllo 你好", &config).unwrap();
+        let kdl = char_to_kdl(&model);
+        assert!(kdl.contains("char-model version=1"));
+        let restored = char_from_kdl(&kdl).unwrap();
+        assert_eq!(restored, model);
+        let ids = restored.encode("hello").unwrap();
+        assert_eq!(restored.decode_to_string(&ids).unwrap(), "hello");
+    }
+
+    #[test]
+    fn bpe_loader_rejects_char_files() {
+        let model = CharTokenizer::train("abc", &Config::new(10, &[])).unwrap();
+        assert!(bpe_from_kdl(&char_to_kdl(&model)).is_err());
+    }
+
+    /// A damaged model file must produce an error, never a panic. Every
+    /// truncation point and every single-character replacement is tried.
+    #[test]
+    fn damaged_model_files_never_panic() {
+        let model = Bpe::train("ab ab ab cd cd\nef", 280, &["<e>"]).unwrap();
+        let text = bpe_to_kdl(&model);
+        let boundaries: Vec<usize> = text
+            .char_indices()
+            .map(|(index, _)| index)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        for &cut in &boundaries {
+            let _ = bpe_from_kdl(&text[..cut]);
+        }
+        for (index, ch) in text.char_indices() {
+            if ch == '#' {
+                continue;
+            }
+            let mut damaged = String::with_capacity(text.len());
+            damaged.push_str(&text[..index]);
+            damaged.push('#');
+            damaged.push_str(&text[index + ch.len_utf8()..]);
+            let _ = bpe_from_kdl(&damaged);
+        }
+    }
+}

@@ -1,0 +1,14 @@
+Notice
+
+The models in models/ were trained with this project's trainer on the source
+code of the Rust standard library: the core and std crates from the rust-src
+component of the Rust toolchain (rustc 1.100.0 when they were built).
+scripts/train-rust-std.sh rebuilds them from that source.
+
+Rust is copyright The Rust Project Developers and is dual-licensed under the
+Apache License, Version 2.0 and the MIT license, at your option. The license
+notice shipped with the toolchain is in share/doc/rust/COPYRIGHT.html.
+
+The trained vocabularies and merge tables are derived from that source text,
+so this notice accompanies them. Two code points (U+FE0F and U+200D) were
+removed from the training text; see scripts/train-rust-std.sh.

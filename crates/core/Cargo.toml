@@ -1,0 +1,13 @@
+[package]
+name = "tok-core"
+description = "Shared tokenizer foundations: errors, limits, hidden-character policy, special tokens, parallel helpers, and the Tokenizer trait"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

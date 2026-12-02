@@ -4,6 +4,7 @@ members = [
     "crates/bpe",
     "crates/char",
     "crates/formats",
+    "crates/simd",
     "crates/cli",
 ]
 resolver = "3"
@@ -20,6 +21,7 @@ tok-core = { path = "crates/core" }
 tok-bpe = { path = "crates/bpe" }
 tok-char = { path = "crates/char" }
 tok-formats = { path = "crates/formats" }
+tok-simd = { path = "crates/simd" }
 fancy-regex = "0.20.2"
 rayon = "1.12"
 regex-syntax = "0.8"

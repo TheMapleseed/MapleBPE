@@ -3,8 +3,7 @@
 //! Each helper walks ASCII bytes directly and decodes UTF-8 only at
 //! non-ASCII positions, so common text never pays for character decoding.
 
-use crate::classes::{is_ascii_other, is_ascii_space, is_letter, is_other, is_space};
-use crate::merge::load_word;
+use crate::classes::{is_ascii_space, is_letter, is_other, is_space};
 
 /// The character starting at byte `at`, if `at` is a char boundary inside
 /// `text`.
@@ -65,41 +64,28 @@ pub(crate) fn run_letters(text: &str, bytes: &[u8], mut end: usize) -> usize {
 
 /// End of the `[^\s\p{L}\p{N}]` run starting at `end`.
 #[inline]
-pub(crate) fn run_other(text: &str, bytes: &[u8], end: usize) -> usize {
-    scan_pred(text, bytes, end, |&b| is_ascii_other(b), is_other)
+pub(crate) fn run_other(text: &str, bytes: &[u8], mut end: usize) -> usize {
+    loop {
+        end = tok_simd::other_end(bytes, end);
+        if end >= bytes.len() || bytes[end] < 0x80 {
+            return end;
+        }
+        let Some(ch) = char_at(text, end) else {
+            return end;
+        };
+        if !is_other(ch) {
+            return end;
+        }
+        end += ch.len_utf8();
+    }
 }
 
-const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-const FOLD_CASE: u64 = 0x2020_2020_2020_2020;
-/// Adds `0x80 - b'a'` to every byte: the high bit survives iff the byte is `>= b'a'`.
-const GE_A: u64 = 0x1F1F_1F1F_1F1F_1F1F;
-/// Adds `0x80 - (b'z' + 1)`: the high bit survives iff the byte is `> b'z'`.
-const GT_Z: u64 = 0x0505_0505_0505_0505;
-
-/// End of the run of ASCII letters starting at `end`, eight bytes at a time.
-///
-/// For ASCII bytes, `b | 0x20` lies in `a..=z` exactly when `b` is an ASCII
-/// letter. The SWAR range test runs on whole words, and any word that contains
-/// a non-ASCII byte falls back to the byte loop.
+/// End of the run of ASCII letters starting at `end` (SIMD on NEON and SSE2,
+/// see `tok-simd`). The run stops at the first byte that is not an ASCII letter,
+/// including any non-ASCII byte; callers decode that character themselves.
 #[inline]
-pub(crate) fn ascii_letters_end(bytes: &[u8], mut end: usize) -> usize {
-    while let Some(word) = load_word(bytes, end) {
-        if word & HIGH_BITS != 0 {
-            break;
-        }
-        let lower = word | FOLD_CASE;
-        let ge = lower.wrapping_add(GE_A);
-        let past_z = lower.wrapping_add(GT_Z);
-        let non_letter = HIGH_BITS & !(ge & !past_z);
-        if non_letter != 0 {
-            return end + (non_letter.trailing_zeros() / 8) as usize;
-        }
-        end += 8;
-    }
-    while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
-        end += 1;
-    }
-    end
+pub(crate) fn ascii_letters_end(bytes: &[u8], end: usize) -> usize {
+    tok_simd::letters_end(bytes, end)
 }
 
 /// A maximal `\s+` run, as found by [`space_run`].

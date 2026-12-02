@@ -200,6 +200,7 @@ version = "0.2.0"
 dependencies = [
  "fancy-regex",
  "tok-core",
+ "tok-simd",
 ]
 
 [[package]]
@@ -226,6 +227,7 @@ version = "0.2.0"
 dependencies = [
  "rayon",
  "regex-syntax",
+ "tok-simd",
 ]
 
 [[package]]
@@ -238,6 +240,10 @@ dependencies = [
  "tok-core",
  "tokio",
 ]
+
+[[package]]
+name = "tok-simd"
+version = "0.2.0"
 
 [[package]]
 name = "tokio"

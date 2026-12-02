@@ -47,3 +47,10 @@ todo-log-next "single-thread encode speed, attempt 3" {
         result "slower in 3 of 3 interleaved pairs: 202/224/223 MB/s against 248/255/266 MB/s (about 12-15%); reverted"
     }
 }
+
+todo-log-simd "single-thread encode speed, attempt 4 (SIMD)" {
+    attempt id="simd-tok-crate" status="pending-ab" commit="see git log: simd-tok-crate" {
+        change "new crate tok-simd: NEON (aarch64) and SSE2 (x86_64) run scanners for letters, other, and visible ASCII, with scalar reference and tests; wired into bpe scan.rs (ascii_letters_end, run_other) and core hidden.rs (skip_visible_ascii); unsafe confined to tok-simd"
+        result "tests pass on aarch64 (exhaustive byte/position check against scalar); clippy -D warnings clean on aarch64 and x86_64 targets; x86_64 tests not run (no x86_64 runtime here). single bench run: 2.97x slower than Hugging Face (baseline 2.91x). Interleaved A/B not yet measured; revert if it does not beat 61538ed-era code in paired runs."
+    }
+}

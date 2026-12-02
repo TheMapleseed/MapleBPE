@@ -1,0 +1,21 @@
+[package]
+name = "tok-simd"
+description = "Byte-class scanning with SIMD fast paths (NEON on aarch64, SSE2 on x86_64) and a scalar reference. The only crate in the workspace that contains unsafe code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+# This crate is the one place unsafe code is allowed, so it does not inherit
+# the workspace `forbid(unsafe_code)`. Its root denies unsafe code, and only the
+# architecture modules allow it, each use with a SAFETY comment.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

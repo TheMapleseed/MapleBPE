@@ -240,10 +240,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tok-simd"
-version = "0.2.0"
-
-[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

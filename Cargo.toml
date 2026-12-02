@@ -4,7 +4,6 @@ members = [
     "crates/bpe",
     "crates/char",
     "crates/formats",
-    "crates/simd",
     "crates/cli",
 ]
 resolver = "3"

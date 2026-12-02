@@ -1140,7 +1140,6 @@ version = "0.2.0"
 dependencies = [
  "rayon",
  "regex-syntax",
- "tok-simd",
 ]
 
 [[package]]
@@ -1153,10 +1152,6 @@ dependencies = [
  "tok-core",
  "tokio",
 ]
-
-[[package]]
-name = "tok-simd"
-version = "0.2.0"
 
 [[package]]
 name = "tokenizers"

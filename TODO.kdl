@@ -49,9 +49,9 @@ todo-log-next "single-thread encode speed, attempt 3" {
 }
 
 todo-log-simd "single-thread encode speed, attempt 4 (SIMD)" {
-    attempt id="simd-tok-crate" status="crate-kept-unwired" commit="049f922 (wiring reverted in the next commit)" {
+    attempt id="simd-tok-crate" status="removed" commit="049f922; removed from the tree in the commit named 'Remove SIMD crate'. Recover with: git show 049f922:crates/simd/src/neon.rs (and sse2.rs, scalar.rs, lib.rs)" {
         change "new crate tok-simd: NEON (aarch64) and SSE2 (x86_64) run scanners for letters, other, and visible ASCII, with scalar reference and tests; unsafe confined to tok-simd"
-        result "tests pass on aarch64 (exhaustive byte/position check against scalar); clippy -D warnings clean on aarch64 and x86_64 targets; x86_64 tests compile but do not run here."
+        result "tests pass on aarch64 (exhaustive byte/position check against scalar); clippy -D warnings clean on aarch64 and x86_64 targets; x86_64 tests compile but do not run here. Removed at the user's request so only the proven Rust scanners remain; parked for later work."
     }
     attempt id="simd-scan-and-visible-wired" status="reverted" commit="049f922 wiring, removed in the revert commit that follows" {
         change "wire tok-simd into bpe scan.rs (ascii_letters_end, run_other) and core hidden.rs (skip_visible_ascii)"
@@ -64,5 +64,13 @@ todo-log-simd "single-thread encode speed, attempt 4 (SIMD)" {
     attempt id="simd-letters-suspect" status="not-tested" commit="none" {
         change "a likely cause of the loss: cl100k words average about 5 bytes, so the 16-byte block setup in letters_end costs more than the SWAR loop it replaces"
         result "untested. Only worth retrying with a short-run prefix (scalar for the first few bytes) and an A/B against baseline."
+    }
+}
+
+todo-log-parked "single-thread encode speed, SIMD parked" {
+    attempt id="simd-parked" status="parked" commit="Remove SIMD crate" {
+        change "SIMD (NEON/SSE2) scanners removed; the code is kept in git history at 049f922 for later work"
+        result "parked until a short-word-safe design (or an A/B that shows a win) exists. Pure Rust scanners are the working baseline again."
+        next "retry letters_end only, with a scalar prefix for the first 8 bytes, then A/B against baseline"
     }
 }

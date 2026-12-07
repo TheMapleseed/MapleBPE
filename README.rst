@@ -2,8 +2,10 @@
 MapleBPE
 ========
 
-A tokenizer written from scratch in Rust, with a strong opinion about what text
-it is willing to read. Use it from **Rust**, **Python**, **TypeScript**, or the
+A tokenizer written from scratch in Rust, built to **chew through documents
+fast**. Give it one large document and it spreads the work across every core,
+with identical output for any thread count. It is also strict about what text it
+is willing to read. Use it from **Rust**, **Python**, **TypeScript**, or the
 command line.
 
 It trains and runs byte-level BPE (including
@@ -11,6 +13,58 @@ It trains and runs byte-level BPE (including
 character-level tokenizer. It reads and writes Hugging Face ``tokenizer.json``
 files and OpenAI tiktoken vocabularies, so you can bring a model in, check it,
 and send it back out.
+
+Speed at a glance
+=================
+
+Time ratios against the other libraries on the same machine, same vocabulary
+(``cl100k_base``), and same 2.41 MB corpus. Every library must produce identical
+token ids before any timing counts. The target is **Linux on x86_64**, and the
+only x86_64 figures so far come from an **emulated** run; see the warning below.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 38 24 24 14
+
+   * - What
+     - x86_64, **emulated** (2 runs)
+     - Apple Silicon, native (4 runs)
+     - Bare-metal x86_64
+   * - One large document, all cores, vs Hugging Face
+     - **2.04x** and **2.13x** faster
+     - 1.90x to 2.08x faster
+     - not measured
+   * - Batch of lines, 10 threads, vs Hugging Face
+     - 1.85x and 2.11x faster
+     - 2.18x to 2.28x faster
+     - not measured
+   * - Batch of lines, 10 threads, vs tiktoken-rs
+     - 8.7x and 9.1x faster
+     - 11.7x to 15.0x faster
+     - not measured
+   * - Single thread, vs Hugging Face
+     - 1.83x and 1.91x **slower**
+     - 3.10x to 3.13x **slower**
+     - not measured
+   * - One large document throughput, 10 threads
+     - about 650 MB/s
+     - about 1,250 MB/s
+     - not measured
+
+.. warning::
+
+   The "emulated" column is the project's x86_64 binary running on an Apple
+   Silicon Mac through Rosetta (the CPU reports itself as ``VirtualApple``). It
+   is real x86_64 machine code and the correctness check passed on it, but
+   Rosetta translates instructions, so its timings are not what an x86_64
+   processor would give. It is the only x86_64 reading we have, and it is shown
+   because it is the closest to the target, not because it can be trusted. The
+   last column stays empty until ``scripts/bench.sh`` runs on real hardware.
+
+The goal is document throughput, and in every run that has been measured, the
+many-core document and batch paths beat Hugging Face and tiktoken-rs. One thread
+is where MapleBPE loses, on every platform measured. The `Benchmarks`_ section
+below has the method, every run, and the caveats.
 
 Benchmarks
 ==========
@@ -20,11 +74,11 @@ one its benchmark numbers are meant to describe.
 
 **No bare-metal x86_64 measurements have been recorded yet.** This section will
 lead with them once ``scripts/bench.sh`` has run on real hardware; see
-`Reproduce it`_. Until then, no speed figure on this page is a claim about the
-target platform. The only figures that exist are the Apple Silicon reference
-runs below, and the platform changes the picture more than you might expect:
-the same x86_64 binary run under emulation on that Mac showed a single-thread
-gap of about 1.9x instead of 3.1x. Do not assume the ratios carry over.
+`Reproduce it`_. Until then, the figures are the emulated x86_64 runs and the
+Apple Silicon reference runs below. The platform changes the picture more than
+you might expect: the emulated x86_64 runs showed a single-thread gap of about
+1.9x where Apple Silicon showed 3.1x. Do not assume ratios carry over from one
+platform to another.
 
 **Method.** Every run compares MapleBPE with Hugging Face ``tokenizers`` and
 tiktoken-rs on the ``cl100k_base`` vocabulary (100,256 tokens) and a 2.41 MB
@@ -43,6 +97,65 @@ Two caveats apply on any machine:
 - **The large-input wins need several cores.** Pinned to one thread, MapleBPE
   was slower than Hugging Face on every machine measured so far. Closing that
   gap is open work; see `TODO.kdl <TODO.kdl>`_.
+
+x86_64 under emulation (Rosetta)
+--------------------------------
+
+The x86_64 build run in a ``linux/amd64`` container on an Apple Silicon Mac
+(Linux kernel x86_64, Rust 1.100.1, release build, 10 threads). Rosetta
+translated the instructions, and the container reported no AVX2. Correctness is
+real: on both runs all three libraries produced the same 648,571 tokens, and
+the batch ids matched on every line. The timings are not trustworthy in
+absolute terms, and the run-to-run spread is wider than on native hardware
+(batch against Hugging Face moved from 1.85x to 2.11x).
+
+.. list-table::
+   :header-rows: 1
+   :widths: 50 25 25
+
+   * - Comparison (median of 15 interleaved pairs)
+     - Run 1
+     - Run 2
+   * - One large document, all cores, vs Hugging Face
+     - 2.04x faster
+     - 2.13x faster
+   * - Batch of lines, 10 threads, vs Hugging Face
+     - 1.85x faster
+     - 2.11x faster
+   * - Batch of lines, 10 threads, vs tiktoken-rs
+     - 8.68x faster
+     - 9.09x faster
+   * - Single thread, vs Hugging Face
+     - 1.83x slower
+     - 1.91x slower
+
+Throughput in megabytes per second (higher is better), run 1 and run 2:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Implementation
+     - 1 thread
+     - 10 threads, batch
+     - 10 threads, one document
+   * - MapleBPE
+     - 170 and 149
+     - 521 and 457
+     - 646 and 649
+   * - Hugging Face ``tokenizers``
+     - 299 and 306
+     - 171 and 180
+     - (one thread)
+   * - tiktoken-rs
+     - 22 and 22
+     - 39 and 38
+     - (one thread)
+   * - naive minbpe (reference)
+     - 13 and 14
+     - n/a
+     - n/a
+
+The hidden-character scan ran at about 2.2 to 2.3 GB/s here.
 
 Reference: Apple Silicon (not the target platform)
 --------------------------------------------------

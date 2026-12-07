@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::error::Error;
-use crate::hidden::{HiddenPolicy, apply, is_hidden};
+use crate::hidden::{HiddenPolicy, apply};
 use crate::limits::{MAX_SPECIAL_TOKENS, MAX_TOKEN_BYTES};
 use crate::security::Security;
 
@@ -29,7 +29,10 @@ pub enum Segment<'a> {
 /// Check special-token strings and return owned copies.
 ///
 /// Rejects empty strings, strings over [`MAX_TOKEN_BYTES`], duplicates, too
-/// many entries, and strings containing hidden characters.
+/// many entries, and strings that [`HiddenPolicy::Reject`] refuses: hidden
+/// characters or more than
+/// [`MAX_COMBINING_MARKS`](crate::hidden::MAX_COMBINING_MARKS) combining
+/// marks in a row.
 pub fn validate_contents(contents: &[&str]) -> Result<Vec<String>, Error> {
     if contents.len() > MAX_SPECIAL_TOKENS {
         return Err(Error::TooManySpecialTokens {
@@ -49,12 +52,7 @@ pub fn validate_contents(contents: &[&str]) -> Result<Vec<String>, Error> {
                 maximum: MAX_TOKEN_BYTES,
             });
         }
-        if let Some((byte_offset, ch)) = content.char_indices().find(|(_, ch)| is_hidden(*ch)) {
-            return Err(Error::HiddenCharacter {
-                codepoint: u32::from(ch),
-                byte_offset,
-            });
-        }
+        apply(content, HiddenPolicy::Reject)?;
         if !seen.insert(content) {
             return Err(Error::DuplicateSpecialToken(content.to_owned()));
         }
@@ -359,6 +357,19 @@ mod tests {
         assert!(validate_contents(&[""]).is_err());
         assert!(validate_contents(&["<e>", "<e>"]).is_err());
         assert!(validate_contents(&["<e>\u{200B}"]).is_err());
+        let stacked = format!(
+            "<e{}>",
+            "\u{301}".repeat(crate::hidden::MAX_COMBINING_MARKS + 1)
+        );
+        assert!(matches!(
+            validate_contents(&[stacked.as_str()]),
+            Err(crate::Error::CombiningMarkRun { .. })
+        ));
+        let at_limit = format!(
+            "<e{}>",
+            "\u{301}".repeat(crate::hidden::MAX_COMBINING_MARKS)
+        );
+        assert!(validate_contents(&[at_limit.as_str()]).is_ok());
         assert_eq!(validate_contents(&["<e>"]).unwrap(), vec!["<e>".to_owned()]);
     }
 }

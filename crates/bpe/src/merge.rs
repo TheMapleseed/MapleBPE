@@ -4,6 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasher, Hasher};
 
+use maplebpe_core::limits::MAX_PIECE_BYTES;
 use maplebpe_core::{Error, parallel};
 
 /// Maximum pretoken byte length handled entirely on the stack without touching
@@ -217,26 +218,78 @@ const fn pack_pair(left: u32, right: u32) -> u64 {
     (left as u64) << 32 | (right as u64)
 }
 
+/// Sentinel for "no neighbour" in [`Node`] links.
+const NO_LINK: u32 = u32::MAX;
+
+/// Token value of a node that has been merged into its left neighbour. No real
+/// token id is this large: vocabularies are capped far below `u32::MAX`.
+const DEAD: u32 = u32::MAX;
+
+/// One byte of a long piece in a doubly linked list. Twelve bytes: a long piece
+/// costs this plus up to three eight-byte heap entries per input byte.
 #[derive(Clone, Copy)]
 struct Node {
     token: u32,
-    prev: Option<usize>,
-    next: Option<usize>,
-    live: bool,
+    prev: u32,
+    next: u32,
 }
+
+/// The largest piece the 32-bit links of [`Node`] can address.
+const MAX_ADDRESSABLE_PIECE: usize = (u32::MAX - 2) as usize;
 
 /// Maximum retained capacity in [`Scratch`] before trimming back down so a
 /// single huge pretoken cannot leave megabytes pinned in thread-local storage.
 const MAX_RETAINED_SCRATCH: usize = 4096;
 
 /// Reusable heap buffers for the rare pretokens longer than [`STACK_LIMIT`].
-#[derive(Default)]
+///
+/// A scratch refuses pieces longer than its `max_piece` instead of allocating
+/// for them: [`encode_long`](MergeTable::encode_long) skips the piece, sets a
+/// flag, and the caller reads it with [`take_oversized`](Self::take_oversized)
+/// and turns it into an error. A caller that never reads the flag must use a
+/// scratch whose limit it knows cannot be exceeded.
 pub(crate) struct Scratch {
     nodes: Vec<Node>,
-    heap: BinaryHeap<(Reverse<u32>, Reverse<usize>)>,
+    heap: BinaryHeap<(Reverse<u32>, Reverse<u32>)>,
+    max_piece: usize,
+    oversized: bool,
+}
+
+impl Default for Scratch {
+    /// A scratch limited only by what the node links can address.
+    fn default() -> Self {
+        Self::with_limit(MAX_ADDRESSABLE_PIECE)
+    }
 }
 
 impl Scratch {
+    /// A scratch that refuses pieces longer than `max_piece` bytes.
+    pub(crate) fn with_limit(max_piece: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            heap: BinaryHeap::new(),
+            max_piece: max_piece.min(MAX_ADDRESSABLE_PIECE),
+            oversized: false,
+        }
+    }
+
+    /// Whether a piece was refused since the last call, clearing the flag.
+    pub(crate) fn take_oversized(&mut self) -> bool {
+        std::mem::take(&mut self.oversized)
+    }
+
+    /// [`take_oversized`](Self::take_oversized) as a `Result`: an error naming
+    /// the limit if a piece was refused since the last call.
+    pub(crate) fn check_not_oversized(&mut self) -> Result<(), Error> {
+        if self.take_oversized() {
+            Err(Error::PieceTooLong {
+                maximum: self.max_piece,
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     /// Drop oversized buffers accumulated during an unusually long pretoken.
     pub(crate) fn trim(&mut self) {
         if self.nodes.capacity() > MAX_RETAINED_SCRATCH {
@@ -449,12 +502,14 @@ impl MergeTable {
         self.pairs.get(&pack_pair(left, right)).copied()
     }
 
-    /// Encode one pretoken into a fresh vector.
-    pub(crate) fn encode(&self, bytes: &[u8]) -> Vec<u32> {
-        let mut out = Vec::with_capacity(bytes.len());
+    /// Encode one pretoken into a fresh vector. Fails only for a piece longer
+    /// than the node links can address (just under 4 GiB).
+    pub(crate) fn encode(&self, bytes: &[u8]) -> Result<Vec<u32>, Error> {
+        let mut out = Vec::with_capacity(bytes.len().min(MAX_PIECE_BYTES));
         let mut scratch = Scratch::default();
         self.encode_into(bytes, &mut scratch, &mut out);
-        out
+        scratch.check_not_oversized()?;
+        Ok(out)
     }
 
     /// Encode one pretoken, appending its token ids directly to `out`.
@@ -596,15 +651,29 @@ impl MergeTable {
     }
 
     fn encode_long(&self, bytes: &[u8], scratch: &mut Scratch, out: &mut Vec<u32>) {
+        if bytes.len() > scratch.max_piece {
+            // Refused before anything is allocated; the caller reports it.
+            scratch.oversized = true;
+            return;
+        }
+        // `max_piece` is at most `MAX_ADDRESSABLE_PIECE`, so every index below
+        // fits in a `u32` and is never `NO_LINK`.
         let last = bytes.len() - 1;
         scratch.nodes.clear();
         scratch
             .nodes
             .extend(bytes.iter().enumerate().map(|(index, byte)| Node {
                 token: self.byte_ids[usize::from(*byte)],
-                prev: index.checked_sub(1),
-                next: if index == last { None } else { Some(index + 1) },
-                live: true,
+                prev: if index == 0 {
+                    NO_LINK
+                } else {
+                    index as u32 - 1
+                },
+                next: if index == last {
+                    NO_LINK
+                } else {
+                    index as u32 + 1
+                },
             }));
 
         scratch.heap.clear();
@@ -612,18 +681,23 @@ impl MergeTable {
             if let Some(pair) =
                 self.lookup(scratch.nodes[index].token, scratch.nodes[index + 1].token)
             {
-                scratch.heap.push((Reverse(pair.rank), Reverse(index)));
+                scratch
+                    .heap
+                    .push((Reverse(pair.rank), Reverse(index as u32)));
             }
         }
 
-        while let Some((Reverse(rank), Reverse(left_i))) = scratch.heap.pop() {
-            if !scratch.nodes[left_i].live {
+        while let Some((Reverse(rank), Reverse(left))) = scratch.heap.pop() {
+            let left_i = left as usize;
+            if scratch.nodes[left_i].token == DEAD {
                 continue;
             }
-            let Some(right_i) = scratch.nodes[left_i].next else {
+            let right = scratch.nodes[left_i].next;
+            if right == NO_LINK {
                 continue;
-            };
-            if !scratch.nodes[right_i].live {
+            }
+            let right_i = right as usize;
+            if scratch.nodes[right_i].token == DEAD {
                 continue;
             }
             let Some(current) =
@@ -640,31 +714,36 @@ impl MergeTable {
             let right_next = scratch.nodes[right_i].next;
             scratch.nodes[left_i].token = merged;
             scratch.nodes[left_i].next = right_next;
-            scratch.nodes[right_i].live = false;
-            scratch.nodes[right_i].prev = None;
-            scratch.nodes[right_i].next = None;
-            if let Some(next_i) = right_next {
-                scratch.nodes[next_i].prev = Some(left_i);
+            scratch.nodes[right_i] = Node {
+                token: DEAD,
+                prev: NO_LINK,
+                next: NO_LINK,
+            };
+            if right_next != NO_LINK {
+                scratch.nodes[right_next as usize].prev = left;
             }
 
-            if let Some(prev_i) = left_prev {
-                let prev_token = scratch.nodes[prev_i].token;
+            if left_prev != NO_LINK {
+                let prev_token = scratch.nodes[left_prev as usize].token;
                 if let Some(neighbor) = self.lookup(prev_token, merged) {
-                    scratch.heap.push((Reverse(neighbor.rank), Reverse(prev_i)));
+                    scratch
+                        .heap
+                        .push((Reverse(neighbor.rank), Reverse(left_prev)));
                 }
             }
-            if let Some(next_i) = right_next {
-                let next_token = scratch.nodes[next_i].token;
+            if right_next != NO_LINK {
+                let next_token = scratch.nodes[right_next as usize].token;
                 if let Some(neighbor) = self.lookup(merged, next_token) {
-                    scratch.heap.push((Reverse(neighbor.rank), Reverse(left_i)));
+                    scratch.heap.push((Reverse(neighbor.rank), Reverse(left)));
                 }
             }
         }
 
-        let mut cursor = Some(0usize);
-        while let Some(index) = cursor {
-            out.push(scratch.nodes[index].token);
-            cursor = scratch.nodes[index].next;
+        let mut cursor = 0u32;
+        while cursor != NO_LINK {
+            let node = scratch.nodes[cursor as usize];
+            out.push(node.token);
+            cursor = node.next;
         }
     }
 }
@@ -676,8 +755,8 @@ mod tests {
     #[test]
     fn overlapping_runs_merge_left_to_right() {
         let table = MergeTable::build(identity_bytes(), [(97, 97, 256), (256, 97, 257)]).unwrap();
-        assert_eq!(table.encode(b"aaa"), vec![257]);
-        assert_eq!(table.encode(b"aaaa"), vec![256, 256]);
+        assert_eq!(table.encode(b"aaa").unwrap(), vec![257]);
+        assert_eq!(table.encode(b"aaaa").unwrap(), vec![256, 256]);
     }
 
     #[test]
@@ -713,6 +792,104 @@ mod tests {
         }
     }
 
+    /// Lowest rank first, leftmost on ties, one merge at a time: slow, and
+    /// obviously what BPE means.
+    fn reference_encode(table: &MergeTable, bytes: &[u8]) -> Vec<u32> {
+        let mut tokens: Vec<u32> = bytes
+            .iter()
+            .map(|&b| table.byte_ids[usize::from(b)])
+            .collect();
+        loop {
+            let mut best: Option<(u32, usize, u32)> = None;
+            for (index, pair) in tokens.windows(2).enumerate() {
+                if let Some(found) = table.lookup(pair[0], pair[1])
+                    && best.is_none_or(|(rank, _, _)| found.rank < rank)
+                {
+                    best = Some((found.rank, index, found.id));
+                }
+            }
+            let Some((_, index, id)) = best else {
+                return tokens;
+            };
+            tokens[index] = id;
+            tokens.remove(index + 1);
+        }
+    }
+
+    #[test]
+    fn long_pieces_match_a_plain_reference_implementation() {
+        let table = MergeTable::build(
+            identity_bytes(),
+            [
+                (97, 98, 256),
+                (98, 99, 257),
+                (256, 99, 258),
+                (97, 97, 259),
+                (259, 258, 260),
+                (260, 260, 261),
+                (99, 99, 262),
+                (262, 97, 263),
+            ],
+        )
+        .unwrap();
+        let mut scratch = Scratch::default();
+        let mut state: u64 = 0x0DDB_1A5E_5BAD_5EED;
+        for len in [33usize, 64, 100, 257, 600, 1500] {
+            for _ in 0..8 {
+                let mut input = Vec::with_capacity(len);
+                for _ in 0..len {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    input.push(b'a' + (state % 3) as u8);
+                }
+                let mut got = Vec::new();
+                table.encode_into(&input, &mut scratch, &mut got);
+                assert_eq!(got, reference_encode(&table, &input), "len={len}");
+                assert!(!scratch.take_oversized());
+            }
+        }
+    }
+
+    #[test]
+    fn a_piece_over_the_limit_is_refused_without_allocating() {
+        let table = MergeTable::build(identity_bytes(), [(97, 97, 256)]).unwrap();
+        let mut scratch = Scratch::with_limit(100);
+
+        let at_limit = vec![b'a'; 100];
+        let mut out = Vec::new();
+        table.encode_into(&at_limit, &mut scratch, &mut out);
+        assert_eq!(out, vec![256; 50]);
+        assert!(scratch.check_not_oversized().is_ok());
+
+        let over = vec![b'a'; 101];
+        let mut out = Vec::new();
+        let capacity_before = scratch.nodes.capacity();
+        table.encode_into(&over, &mut scratch, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(scratch.nodes.capacity(), capacity_before);
+        assert!(matches!(
+            scratch.check_not_oversized(),
+            Err(maplebpe_core::Error::PieceTooLong { maximum: 100 })
+        ));
+        // The flag is cleared by being read, so the next piece is unaffected.
+        assert!(scratch.check_not_oversized().is_ok());
+        let mut out = Vec::new();
+        table.encode_into(&at_limit, &mut scratch, &mut out);
+        assert_eq!(out.len(), 50);
+    }
+
+    #[test]
+    fn node_and_heap_entries_stay_small() {
+        // Memory per input byte of a long piece is the sum of these; see
+        // `limits::MAX_PIECE_BYTES`.
+        assert_eq!(std::mem::size_of::<super::Node>(), 12);
+        assert_eq!(
+            std::mem::size_of::<(std::cmp::Reverse<u32>, std::cmp::Reverse<u32>)>(),
+            8
+        );
+    }
+
     #[test]
     fn duplicate_pairs_are_rejected() {
         assert!(MergeTable::build(identity_bytes(), [(97, 98, 256), (97, 98, 257)]).is_err());
@@ -738,8 +915,8 @@ mod tests {
         tokens.push(Some(b"abc".to_vec()));
         tokens.push(Some(b"abd".to_vec()));
         table.populate_exact(&[256, 257, 258, 259], &tokens, 0);
-        assert_eq!(table.encode(b"abc"), vec![256, 99]);
-        assert_eq!(table.encode(b"abd"), vec![259]);
+        assert_eq!(table.encode(b"abc").unwrap(), vec![256, 99]);
+        assert_eq!(table.encode(b"abd").unwrap(), vec![259]);
     }
 
     fn identity_bytes() -> [u32; 256] {

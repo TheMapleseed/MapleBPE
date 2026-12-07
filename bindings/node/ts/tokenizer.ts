@@ -126,14 +126,29 @@ function expectIds(value: unknown): Uint32Array {
   return ids;
 }
 
+/**
+ * The caller's own options, copied onto an object with no prototype.
+ *
+ * Options such as `trustModelSecurity` and `overwrite` switch protections off,
+ * so they must come from the object the caller passed, never from anything
+ * inherited. If another package pollutes `Object.prototype`, a plain
+ * `options["trustModelSecurity"]` would read the polluted value and turn the
+ * protection off for every later call. Only own enumerable properties are
+ * copied, and the copy inherits nothing.
+ */
 function expectOptions(name: string, value: unknown): Record<string, unknown> {
+  const own: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   if (value === undefined) {
-    return {};
+    return own;
   }
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new TypeError(`${name} must be an object, not ${describe(value)}`);
   }
-  return value as Record<string, unknown>;
+  const given = value as Record<string, unknown>;
+  for (const key of Object.keys(given)) {
+    own[key] = given[key];
+  }
+  return own;
 }
 
 function rejectUnknownOptions(name: string, options: Record<string, unknown>, known: readonly string[]): void {

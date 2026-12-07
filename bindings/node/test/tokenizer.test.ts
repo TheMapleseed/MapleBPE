@@ -238,6 +238,31 @@ describe("maplebpe", () => {
     );
   });
 
+  it("ignores options inherited through a polluted Object.prototype", () => {
+    const weakened = Tokenizer.train(CORPUS, 300).toKdl().replace('hidden="reject"', 'hidden="strip"');
+    const path = join(scratch, "pollution.kdl");
+    writeFileSync(path, weakened, "utf8");
+    const existing = join(scratch, "pollution-existing.kdl");
+    bpe.save(existing);
+    const polluted = Object.prototype as Record<string, unknown>;
+    polluted["trustModelSecurity"] = true;
+    polluted["overwrite"] = true;
+    try {
+      // The protections stay on: nothing the caller wrote asked to turn them off.
+      assert.throws(() => Tokenizer.fromKdl(weakened), UntrustedModelError);
+      assert.throws(() => Tokenizer.load(path), UntrustedModelError);
+      assert.throws(() => Tokenizer.load(path, {}), UntrustedModelError);
+      assert.ok(thrown(() => bpe.save(existing)) instanceof IoError);
+      assert.ok(thrown(() => bpe.save(existing, {})) instanceof IoError);
+      // An option the caller does pass still works.
+      assert.equal(Tokenizer.load(path, { trustModelSecurity: true }).kind, "bpe");
+      bpe.save(existing, { overwrite: true });
+    } finally {
+      delete polluted["trustModelSecurity"];
+      delete polluted["overwrite"];
+    }
+  });
+
   it("round-trips unicode", () => {
     const text = "naïve café 你好 🙂 \u00a0 end";
     assert.equal(bpe.decodeString(bpe.encode(text)), text);

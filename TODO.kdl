@@ -178,3 +178,67 @@ todo-no-json "No JSON in shipped code, 2026-12-07" {
     verified "workspace tests (236), clippy -D warnings including --no-default-features, rustdoc -D warnings, cargo audit in all three lockfiles, Rust 1.88, cargo package for all six crates, Python binding (mypy strict, 20 tests), Node binding on linux/amd64 (23 tests), scripts/evaluate.sh, bench parity against real cl100k"
     note "cargo package reuses an extracted copy of an unchanged version number from a temporary registry keyed by the target directory; after changing a crate without a version bump, package with a fresh CARGO_TARGET_DIR or the old sources are verified instead of the new ones"
 }
+
+todo-code-review "code review: security, functionality, control flow, malicious code, backdoors, 2026-12-07" {
+    status "done for the medium findings; low and info items open"
+    result "four independent reviews (core and bpe, formats and CLI, bindings, scripts and CI). No malicious code, backdoors, telemetry, network access at run time, install hooks or hidden-character bypass was found. The shipped model was checked: sha256 equals the Git LFS oid, structure is valid, zero hidden characters, no embedded URLs or injected instructions."
+    fixed {
+        item id="M1" "a model file could relax its own security (hidden policy, special-token parsing). The default loaders (load, load_str, load_async, bpe_from_kdl, char_from_kdl) now always return hidden=reject and parse_specials=false; fold_spaces is kept because it changes ids and admits nothing. The *_trusted loaders honour the file. The CLI and both bindings use the trusted loaders behind their explicit refusal (--trust-model-security, trustModelSecurity, trust_model_security)."
+        item id="M2" "decode could build an unbounded output from a large id list: new Tokenizer::decode_limited and MAX_DECODE_BYTES (1 GiB); sizes are summed with checked_add and allocated with try_reserve_exact; new Error::OutputTooLarge"
+        item id="M3" "one unbroken run of text could allocate memory without limit in the merge engine: pieces over MAX_PIECE_BYTES (16 MiB) are refused on every encode path with Error::PieceTooLong; merge nodes shrank to 12 bytes and heap entries to 8; training and encode_piece keep a limit only a u32 index can reach"
+        item id="M4" "encode_piece now returns Result (API change); tiktoken import uses it"
+        item id="M5" "Node options read through an inherited Object.prototype could set trustModelSecurity or overwrite; options are copied from own properties into a null-prototype object"
+        item id="M6" "scripts/train-model.sh: private copy of every archive, hash and extract the copy, cache entry only after the hash matches, structural archive checks (no links, one top folder, size limits), atomic final move"
+        item id="M7" "scripts/select-training-crates.sh: only index.crates.io caches, only unpacked-and-built crates, license read from the archive, glob guard, counters for skipped crates; regenerates models/training-data.kdl byte for byte"
+        item id="M8" "binding error mapping: OutputTooLarge, PieceTooLong, Pretokenize and CountOverflow map to LimitExceeded"
+    }
+    verified "workspace tests (245), fmt, clippy -D warnings (also --no-default-features), rustdoc -D warnings, Rust 1.88 full suite, cargo audit --deny warnings in all three lockfiles, cargo package for all six crates (fresh CARGO_TARGET_DIR), Python binding (mypy strict, 20 tests), Node binding on linux/amd64 (24 tests, including the prototype-pollution test), scripts/evaluate.sh, bench builds, model-training equivalence (byte-identical model), hostile-archive tests for check_archive"
+    open {
+        item "multi-file training holds the corpus twice in memory"
+        item "Node: decode accepts SharedArrayBuffer-backed arrays; panic=abort in the addon; the native loader accepts any package.json it finds; the npm os/cpu fields do not describe a locally built .node"
+        item "Python: OverflowError on out-of-range ids instead of INVALID_ARGUMENT"
+        item "bindings/node/scripts/prepack.mjs on Windows"
+        item "special-token matching is O(n x k); use aho-corasick"
+        item "tiktoken import spends CPU before a failure is reported"
+        item "decode_checked is in the Rust library only; the Python and Node bindings and `bpe decode` do not expose it yet"
+        item "per-thread caches keep plaintext fragments after use; add clear_thread_caches"
+        item "a small model file can expand to a 256 MiB budget"
+        item "CI: pip, maturin, pytest, mypy and cargo-audit are not pinned, and the toolchain is floating stable; bench/ has no cargo audit and no deny.toml; pinned action SHAs could not be verified offline"
+        item "reproducibility: record the Rust std source hash, the trainer commit and the model sha256 in training-data.kdl; ALLOW_TOOLCHAIN_DRIFT and MODEL_OUT runs carry no provenance"
+        item "scripts/check-bindings.sh: the unsafe check can be bypassed by formatting; sort -V mis-orders prerelease versions"
+        item "a change to the LFS model shows only a pointer diff in review; check the sha256 recorded next to it"
+        item "NOTICE: check Apache and MIT notice requirements for the training crates"
+    }
+}
+
+todo-hidden-hardening "hidden-character filtering audit and hardening, 2026-12-07" {
+    status "done; expansion options open"
+    audit {
+        item "every encode path (encode, encode_parallel, encode_into, encode_batch, encode_with_specials, both tokenizers), training, special-token and unknown-token validation and the character vocabulary go through the hidden-character policy; encode_piece skips it by design (vocabulary verification only)"
+        item "the byte-level parallel fast path checks each shard on its own; sound because every cut follows an ASCII character, which ends a combining-mark run; the character tokenizer checks the whole text before sharding"
+        item "probe of 29 known invisible, blank and smuggling characters against the shipped model: one gap, U+16FE4 KHITAN SMALL SCRIPT FILLER (blank glyph, not Default_Ignorable in the Unicode data)"
+    }
+    fixed {
+        item "U+16FE4 is hidden (blank-rendering); scripts/train-model.sh strips it too. Neither the standard library nor any cached training crate contains it, so the corpus and the shipped model are unchanged"
+        item "hidden.rs: the scan fails closed (Error::Internal) if it ever loses its place, instead of passing the rest of the text unchecked; Strip mode likewise"
+        item "a test pins the combining-mark table to the Unicode data, so an empty table cannot silently switch off the stacked-mark limit"
+        item "special-token and unknown-token text is refused for stacked combining marks, not only hidden characters"
+        item "new Tokenizer::decode_checked(ids, policy): decoded text goes through the hidden-character policy. Ids can come from a language model, and the byte tokens can spell any hidden character"
+        item "new hidden::escape_for_display and error::display_path; preview also escapes blank-rendering characters. Error::Io, formats and CLI messages escape paths, so a file name cannot send terminal escape sequences, fake log lines or bidi overrides"
+        item "no-replace writes: formats::Existing, atomic_write_with, save_bpe_with, save_char_with and async versions claim the target with an exclusive create, then rename over the claim. The CLI without --force and the bindings without overwrite use it, which closes the check-then-write race; dangling symlinks count as existing in both"
+        item "tests: the parallel path matches the single-thread checks at every cut for every pretokenizer; no merged token in the shipped model contains a hidden character"
+    }
+    decided {
+        item "FIFOs and character devices stay readable: reads are size-limited, so /dev/zero cannot exhaust memory, and refusing FIFOs would break `--file <(command)`"
+        item "a broken pipe still exits 0 (the reader chose to stop; a pipeline with pipefail reports the reader's own failure)"
+    }
+    verified "workspace tests (254) on stable and Rust 1.88, fmt, clippy -D warnings (also --no-default-features), rustdoc -D warnings, scripts/evaluate.sh, bindings-core (12 + 6), Python (mypy strict, 20 tests), Node on linux/amd64 (24 tests)"
+    expansion-candidates {
+        item "expose decode_checked in Python, Node and `bpe decode --check-hidden`"
+        item "lone carriage return: CR not followed by LF overwrites a terminal line and hides what came before it"
+        item "unassigned code points (Cn): smuggling channel similar to tags; rejecting them can refuse text written for a newer Unicode version"
+        item "styled letters (fullwidth, mathematical alphanumerics, enclosed and squared letters) that evade keyword filters"
+        item "mixed-script words (UTS #39), such as Cyrillic letters inside a Latin word"
+        item "space steganography with U+2000..U+200A and similar widths: fold_spaces already turns them into U+0020; consider making it the default for new models"
+    }
+}

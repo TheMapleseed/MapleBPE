@@ -135,7 +135,9 @@ pub fn import(
 /// Require every `(rank, bytes)` entry to encode to exactly `[rank]`.
 fn check_reencodes(model: &Bpe, entries: &[(u32, Vec<u8>)]) -> Result<(), Error> {
     let failures = parallel::map(entries, 0, |(rank, bytes)| {
-        (model.encode_piece(bytes) != [*rank]).then_some(*rank)
+        // A piece the merge engine cannot take is as much a mismatch as one
+        // that encodes to something else.
+        (model.encode_piece(bytes).ok().as_deref() != Some(&[*rank][..])).then_some(*rank)
     });
     match failures.into_iter().flatten().next() {
         Some(rank) => Err(Error::Unsupported(format!(
@@ -372,7 +374,7 @@ mod tests {
             security: Security::default(),
         })
         .unwrap();
-        assert_eq!(model.encode_piece(b"abc"), vec![256, 99]);
+        assert_eq!(model.encode_piece(b"abc").unwrap(), vec![256, 99]);
         let message = export(&model).unwrap_err().to_string();
         assert!(message.contains("258"), "{message}");
     }

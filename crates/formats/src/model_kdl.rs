@@ -122,8 +122,39 @@ pub fn char_to_kdl(model: &CharTokenizer) -> String {
     w.finish()
 }
 
-/// Read a model of either kind from KDL text.
-pub fn load(text: &str) -> Result<Loaded, Error> {
+/// The security a model file is allowed to impose without the caller's say-so.
+///
+/// A model file is untrusted input, and its `security` node decides how
+/// untrusted *text* is encoded. Allowing or stripping hidden characters, or
+/// parsing special tokens out of text, weakens the defaults, so those two
+/// settings are always reset to their secure values here. Space folding is
+/// kept: it only normalizes lookalike spaces, it never admits anything, and a
+/// model trained with it produces different ids without it.
+const fn enforced(requested: Security) -> Security {
+    Security {
+        hidden: HiddenPolicy::Reject,
+        parse_specials: false,
+        fold_spaces: requested.fold_spaces,
+    }
+}
+
+fn apply_enforced(loaded: Loaded) -> Loaded {
+    match loaded {
+        Loaded::Bpe(model) => {
+            let security = enforced(model.security());
+            Loaded::Bpe(Box::new(model.with_security(security)))
+        }
+        Loaded::Char(model) => {
+            let security = enforced(model.security());
+            Loaded::Char(model.with_security(security))
+        }
+    }
+}
+
+/// Read a model of either kind from KDL text, **honouring the file's own
+/// `security` node**, including one that allows hidden characters or parses
+/// special tokens. Only for files the caller trusts.
+pub fn load_trusted(text: &str) -> Result<Loaded, Error> {
     let root = parse_document(text)?;
     match root.name.as_str() {
         "bpe" => compile_bpe(&root).map(|model| Loaded::Bpe(Box::new(model))),
@@ -134,20 +165,52 @@ pub fn load(text: &str) -> Result<Loaded, Error> {
     }
 }
 
-/// Read a BPE model from KDL text.
-pub fn bpe_from_kdl(text: &str) -> Result<Bpe, Error> {
-    match load(text)? {
+/// Read a model of either kind from KDL text, always with secure settings:
+/// whatever the file's `security` node asks for, hidden characters are
+/// rejected and special tokens are not parsed out of text. The file is still
+/// fully validated, `security` node included.
+pub fn load(text: &str) -> Result<Loaded, Error> {
+    load_trusted(text).map(apply_enforced)
+}
+
+fn into_bpe(loaded: Loaded) -> Result<Bpe, Error> {
+    match loaded {
         Loaded::Bpe(model) => Ok(*model),
         Loaded::Char(_) => Err(Error::Model("expected a `bpe` model".to_owned())),
     }
 }
 
-/// Read a character-level model from KDL text.
-pub fn char_from_kdl(text: &str) -> Result<CharTokenizer, Error> {
-    match load(text)? {
+fn into_char(loaded: Loaded) -> Result<CharTokenizer, Error> {
+    match loaded {
         Loaded::Char(model) => Ok(model),
         Loaded::Bpe(_) => Err(Error::Model("expected a `char-model` model".to_owned())),
     }
+}
+
+/// Read a BPE model from KDL text, always with secure settings (see
+/// [`load_str`](crate::load_str)).
+pub fn bpe_from_kdl(text: &str) -> Result<Bpe, Error> {
+    into_bpe(load(text)?)
+}
+
+/// Read a BPE model from KDL text, honouring the file's `security` node (see
+/// [`load_str_trusted`](crate::load_str_trusted)). Only for files the caller
+/// trusts.
+pub fn bpe_from_kdl_trusted(text: &str) -> Result<Bpe, Error> {
+    into_bpe(load_trusted(text)?)
+}
+
+/// Read a character-level model from KDL text, always with secure settings
+/// (see [`load_str`](crate::load_str)).
+pub fn char_from_kdl(text: &str) -> Result<CharTokenizer, Error> {
+    into_char(load(text)?)
+}
+
+/// Read a character-level model from KDL text, honouring the file's
+/// `security` node (see [`load_str_trusted`](crate::load_str_trusted)). Only
+/// for files the caller trusts.
+pub fn char_from_kdl_trusted(text: &str) -> Result<CharTokenizer, Error> {
+    into_char(load_trusted(text)?)
 }
 
 /// `fold-spaces=1` is written only when folding is on, so files of models
@@ -577,7 +640,11 @@ fn prop_u32(node: &Node, name: &str) -> Result<u32, Error> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl};
+    use super::{
+        bpe_from_kdl, bpe_from_kdl_trusted, bpe_to_kdl, char_from_kdl, char_from_kdl_trusted,
+        char_to_kdl, load, load_trusted,
+    };
+    use crate::Loaded;
     use maplebpe_bpe::{Bpe, Tokenizer};
     use maplebpe_char::{CharTokenizer, Config};
     use maplebpe_core::{HiddenPolicy, Security};
@@ -692,9 +759,87 @@ mod tests {
                 merges { merge left=97 right=98 id=258 }
             }
         "#;
-        let model = bpe_from_kdl(text).unwrap();
+        let model = bpe_from_kdl_trusted(text).unwrap();
         assert_eq!(model.encode("ab<|e|>ab").unwrap(), vec![258, 256, 258]);
         assert_eq!(model.encode("<|e|>extra").unwrap(), vec![257]);
+    }
+
+    /// A file that asks for hidden characters to be allowed and for special
+    /// tokens to be parsed out of text.
+    const RELAXED_BPE: &str = r#"
+        bpe version=3 {
+            pretokenizer "subword"
+            security hidden="allow" parse-specials=1 fold-spaces=1
+            specials { special "<|e|>" id=256 }
+            merges { merge left=97 right=98 id=257 }
+        }
+    "#;
+
+    const RELAXED_CHAR: &str = r#"
+        char-model version=1 {
+            security hidden="strip" parse-specials=1
+            unk id=0 "<unk>"
+            specials { special "<s>" id=1 }
+            characters { character id=2 code=97 }
+        }
+    "#;
+
+    #[test]
+    fn default_loaders_ignore_a_file_that_relaxes_security() {
+        let model = bpe_from_kdl(RELAXED_BPE).unwrap();
+        // Hidden characters stay rejected and specials stay literal text...
+        assert_eq!(model.security().hidden, HiddenPolicy::Reject);
+        assert!(!model.security().relaxes_defaults());
+        assert!(model.encode("a\u{200B}b").is_err());
+        assert_eq!(model.encode("ab<|e|>").unwrap()[0], 257);
+        assert!(!model.encode("ab<|e|>").unwrap().contains(&256));
+        // ...while space folding, which changes ids and admits nothing, is kept.
+        assert!(model.security().fold_spaces);
+
+        let chars = char_from_kdl(RELAXED_CHAR).unwrap();
+        assert_eq!(chars.security(), Security::default());
+        assert!(chars.encode("a\u{200B}a").is_err());
+
+        match load(RELAXED_BPE).unwrap() {
+            Loaded::Bpe(model) => assert!(!model.security().relaxes_defaults()),
+            Loaded::Char(_) => panic!("expected a BPE model"),
+        }
+        match load(RELAXED_CHAR).unwrap() {
+            Loaded::Char(model) => assert!(!model.security().relaxes_defaults()),
+            Loaded::Bpe(_) => panic!("expected a character model"),
+        }
+    }
+
+    #[test]
+    fn trusted_loaders_honour_the_file() {
+        let model = bpe_from_kdl_trusted(RELAXED_BPE).unwrap();
+        assert_eq!(model.security().hidden, HiddenPolicy::Allow);
+        assert!(model.security().parse_specials);
+        assert!(model.encode("ab<|e|>").unwrap().contains(&256));
+
+        let chars = char_from_kdl_trusted(RELAXED_CHAR).unwrap();
+        assert_eq!(chars.security().hidden, HiddenPolicy::Strip);
+        assert!(chars.security().parse_specials);
+
+        match load_trusted(RELAXED_BPE).unwrap() {
+            Loaded::Bpe(model) => assert!(model.security().relaxes_defaults()),
+            Loaded::Char(_) => panic!("expected a BPE model"),
+        }
+    }
+
+    #[test]
+    fn default_loaders_still_validate_the_security_node() {
+        for bad in [
+            r#"security hidden="sometimes" parse-specials=0"#,
+            r#"security hidden="reject" parse-specials=7"#,
+            r#"security hidden="reject" parse-specials=0 extra=1"#,
+        ] {
+            let text = RELAXED_BPE.replace(
+                r#"security hidden="allow" parse-specials=1 fold-spaces=1"#,
+                bad,
+            );
+            assert!(bpe_from_kdl(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -768,10 +913,17 @@ mod tests {
         let model = CharTokenizer::train("hello world, héllo 你好", &config).unwrap();
         let kdl = char_to_kdl(&model);
         assert!(kdl.contains("char-model version=1"));
-        let restored = char_from_kdl(&kdl).unwrap();
+        // The model was trained to strip hidden characters, so only the
+        // trusted loader gives that back; the default loader never does.
+        let restored = char_from_kdl_trusted(&kdl).unwrap();
         assert_eq!(restored, model);
         let ids = restored.encode("hello").unwrap();
         assert_eq!(restored.decode_to_string(&ids).unwrap(), "hello");
+
+        let secure = char_from_kdl(&kdl).unwrap();
+        assert_eq!(secure.security().hidden, HiddenPolicy::Reject);
+        assert_eq!(secure.encode("hello").unwrap(), ids);
+        assert_eq!(secure, model.with_security(Security::default()));
     }
 
     #[test]

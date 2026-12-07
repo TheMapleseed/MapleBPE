@@ -66,6 +66,18 @@ pub enum Error {
     CountOverflow,
     /// `ids` contained a token id this tokenizer does not define.
     UnknownToken(u32),
+    /// Decoding would produce more than `maximum` bytes. See
+    /// [`crate::limits::MAX_DECODE_BYTES`].
+    OutputTooLarge {
+        /// The cap that applied, in bytes.
+        maximum: usize,
+    },
+    /// One pretokenizer match, a single unbroken run of text, was longer than
+    /// `maximum` bytes. See [`crate::limits::MAX_PIECE_BYTES`].
+    PieceTooLong {
+        /// The cap that applied, in bytes.
+        maximum: usize,
+    },
     /// Decoded bytes were not valid UTF-8.
     InvalidUtf8 {
         /// Byte index of the first invalid sequence.
@@ -144,6 +156,13 @@ impl std::fmt::Display for Error {
             ),
             Error::CountOverflow => write!(f, "a count or byte length overflowed"),
             Error::UnknownToken(id) => write!(f, "unknown token id {id}"),
+            Error::OutputTooLarge { maximum } => {
+                write!(f, "decoding would produce more than {maximum} bytes")
+            }
+            Error::PieceTooLong { maximum } => write!(
+                f,
+                "an unbroken run of text is longer than {maximum} bytes, the most that is merged at once"
+            ),
             Error::InvalidUtf8 { valid_up_to } => {
                 write!(f, "decoded bytes are not valid UTF-8 at byte {valid_up_to}")
             }
@@ -152,7 +171,7 @@ impl std::fmt::Display for Error {
             Error::Unsupported(message) => write!(f, "unsupported: {message}"),
             Error::Internal(message) => write!(f, "internal error: {message}"),
             Error::Io { path, source } => {
-                write!(f, "could not access {}: {source}", path.display())
+                write!(f, "could not access {}: {source}", display_path(path))
             }
         }
     }
@@ -171,18 +190,35 @@ impl std::error::Error for Error {
 /// [`MAX_ERROR_PREVIEW_BYTES`](crate::limits::MAX_ERROR_PREVIEW_BYTES) bytes.
 ///
 /// Long input is shortened at a character boundary and the total length is
-/// appended, so a huge malformed file cannot balloon an error message.
+/// appended, so a huge malformed file cannot balloon an error message. Control
+/// and hidden characters are escaped (see
+/// [`escape_for_display`](crate::hidden::escape_for_display)), including the
+/// blank-rendering ones that `Debug` formatting prints as they are.
 #[must_use]
 pub fn preview(text: &str) -> String {
     let limit = crate::limits::MAX_ERROR_PREVIEW_BYTES;
     if text.len() <= limit {
-        return format!("{text:?}");
+        return crate::hidden::escape_for_display(&format!("{text:?}")).into_owned();
     }
     let mut cut = limit;
     while !text.is_char_boundary(cut) {
         cut -= 1;
     }
-    format!("{:?}... ({} bytes)", &text[..cut], text.len())
+    let quoted = format!("{:?}", &text[..cut]);
+    format!(
+        "{}... ({} bytes)",
+        crate::hidden::escape_for_display(&quoted),
+        text.len()
+    )
+}
+
+/// A path as it may be shown in a message: lossily converted to UTF-8, with
+/// control and hidden characters escaped, so a file name cannot carry
+/// terminal escape sequences, line breaks, or bidirectional overrides into
+/// the output.
+#[must_use]
+pub fn display_path(path: &std::path::Path) -> String {
+    crate::hidden::escape_for_display(&path.to_string_lossy()).into_owned()
 }
 
 /// Wrap an I/O error with the path it came from.
@@ -190,5 +226,39 @@ pub fn io_at(path: &std::path::Path, source: std::io::Error) -> Error {
     Error::Io {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{display_path, io_at, preview};
+
+    #[test]
+    fn previews_escape_everything_that_could_spoof_output() {
+        assert_eq!(preview("plain"), "\"plain\"");
+        let shown = preview("x\u{2800}\u{3164}\u{1b}[2J\u{202E}");
+        assert!(
+            !shown
+                .chars()
+                .any(|ch| ch.is_control() || crate::hidden::is_hidden(ch)),
+            "{shown}"
+        );
+        let long = format!(
+            "{}\u{2800}",
+            "a".repeat(crate::limits::MAX_ERROR_PREVIEW_BYTES)
+        );
+        assert!(preview(&long).ends_with(&format!("... ({} bytes)", long.len())));
+    }
+
+    #[test]
+    fn paths_in_messages_cannot_carry_terminal_controls() {
+        let hostile = std::path::Path::new("dir/\u{1b}]0;owned\u{7}\nfake: ok\u{202E}.kdl");
+        let shown = display_path(hostile);
+        assert_eq!(
+            shown,
+            "dir/\\u{1b}]0;owned\\u{7}\\u{a}fake: ok\\u{202e}.kdl"
+        );
+        let message = io_at(hostile, std::io::ErrorKind::NotFound.into()).to_string();
+        assert!(!message.contains('\u{1b}') && !message.contains('\n'));
     }
 }

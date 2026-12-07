@@ -7,7 +7,9 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use maplebpe_core::error::preview;
-use maplebpe_core::limits::{BYTE_VOCAB, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE};
+use maplebpe_core::limits::{
+    BYTE_VOCAB, MAX_PIECE_BYTES, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE,
+};
 use maplebpe_core::special::{CleanSegment, clean_segments, validate_contents};
 use maplebpe_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer, parallel};
 
@@ -151,7 +153,7 @@ impl BatchWorker {
     fn new() -> Self {
         Self {
             model_id: 0,
-            scratch: Scratch::default(),
+            scratch: Scratch::with_limit(MAX_PIECE_BYTES),
             slots: vec![InlineSlot::EMPTY; BATCH_CACHE_LEN].into_boxed_slice(),
         }
     }
@@ -573,8 +575,10 @@ impl Bpe {
     ///
     /// This is for verifying imported vocabularies. Ordinary input should go
     /// through [`Tokenizer::encode`].
-    #[must_use]
-    pub fn encode_piece(&self, bytes: &[u8]) -> Vec<u32> {
+    ///
+    /// Fails with [`Error::PieceTooLong`] only for a piece of about 4 GiB or
+    /// more, which the merge engine cannot address; tokens are far shorter.
+    pub fn encode_piece(&self, bytes: &[u8]) -> Result<Vec<u32>, Error> {
         self.table.encode(bytes)
     }
 
@@ -677,7 +681,7 @@ impl Bpe {
                         |worker, &(byte_base, shard)| -> Result<Vec<u32>, Error> {
                             let cleaned = security.clean_at(shard, byte_base)?;
                             let mut ids = Vec::with_capacity(cleaned.len() / 2);
-                            self.encode_text_worker(&cleaned, worker, &mut ids);
+                            self.encode_text_worker(&cleaned, worker, &mut ids)?;
                             Ok(ids)
                         },
                     );
@@ -706,7 +710,10 @@ impl Bpe {
             out.clear();
             out.reserve(cleaned.len() / 2);
             let mut worker = WorkerGuard::acquire(self.model_id);
-            self.encode_text_worker(&cleaned, &mut worker, out);
+            if let Err(err) = self.encode_text_worker(&cleaned, &mut worker, out) {
+                out.clear();
+                return Err(err);
+            }
             return Ok(());
         }
 
@@ -745,31 +752,52 @@ impl Bpe {
             out.reserve(text_len / 2);
             let mut worker = WorkerGuard::acquire(self.model_id);
             for &shard in &shards {
-                self.encode_shard_worker(shard, &mut worker, out);
+                if let Err(err) = self.encode_shard_worker(shard, &mut worker, out) {
+                    out.clear();
+                    return Err(err);
+                }
             }
             return Ok(());
         }
-        let parts = parallel::map_with_init(
+        let encoded = parallel::map_with_init(
             &shards,
             threads,
             || WorkerGuard::acquire(self.model_id),
-            |worker, &shard| {
+            |worker, &shard| -> Result<Vec<u32>, Error> {
                 let mut ids = Vec::new();
-                self.encode_shard_worker(shard, worker, &mut ids);
-                ids
+                self.encode_shard_worker(shard, worker, &mut ids)?;
+                Ok(ids)
             },
         );
+        let mut parts = Vec::with_capacity(encoded.len());
+        for result in encoded {
+            match result {
+                Ok(ids) => parts.push(ids),
+                Err(err) => {
+                    out.clear();
+                    return Err(err);
+                }
+            }
+        }
         parallel::flatten_into(&parts, threads, out);
         Ok(())
     }
 
-    fn encode_shard_worker(&self, shard: Shard<'_>, worker: &mut BatchWorker, ids: &mut Vec<u32>) {
+    fn encode_shard_worker(
+        &self,
+        shard: Shard<'_>,
+        worker: &mut BatchWorker,
+        ids: &mut Vec<u32>,
+    ) -> Result<(), Error> {
         match shard {
             Shard::Text(piece) => {
                 ids.reserve(piece.len() / 2);
-                self.encode_text_worker(piece, worker, ids);
+                self.encode_text_worker(piece, worker, ids)
             }
-            Shard::Special(id) => ids.push(id),
+            Shard::Special(id) => {
+                ids.push(id);
+                Ok(())
+            }
         }
     }
 
@@ -783,7 +811,7 @@ impl Bpe {
         text: &str,
         parse_specials: bool,
         ids: &mut Vec<u32>,
-        mut encode_text: impl FnMut(&str, &mut Vec<u32>),
+        mut encode_text: impl FnMut(&str, &mut Vec<u32>) -> Result<(), Error>,
     ) -> Result<(), Error> {
         let security = Security {
             parse_specials,
@@ -791,7 +819,7 @@ impl Bpe {
         };
         for segment in clean_segments(text, security, &self.specials)? {
             match segment {
-                CleanSegment::Text(piece) => encode_text(&piece, ids),
+                CleanSegment::Text(piece) => encode_text(&piece, ids)?,
                 CleanSegment::Special(id) => ids.push(id),
             }
         }
@@ -804,14 +832,27 @@ impl Bpe {
             text,
             self.security.parse_specials,
             &mut out,
-            |piece, ids| {
-                self.encode_text_worker(piece, worker, ids);
-            },
+            |piece, ids| self.encode_text_worker(piece, worker, ids),
         )?;
         Ok(out)
     }
 
-    fn encode_text_worker(&self, text: &str, worker: &mut BatchWorker, out: &mut Vec<u32>) {
+    /// Encode already-checked `text`, appending to `out`.
+    ///
+    /// Fails with [`Error::PieceTooLong`] if one unbroken run of text is
+    /// longer than [`MAX_PIECE_BYTES`](maplebpe_core::limits::MAX_PIECE_BYTES);
+    /// `out` may then hold a partial result and the caller must discard it.
+    fn encode_text_worker(
+        &self,
+        text: &str,
+        worker: &mut BatchWorker,
+        out: &mut Vec<u32>,
+    ) -> Result<(), Error> {
+        self.encode_text_pieces(text, worker, out);
+        worker.scratch.check_not_oversized()
+    }
+
+    fn encode_text_pieces(&self, text: &str, worker: &mut BatchWorker, out: &mut Vec<u32>) {
         if text.len() >= DOC_CACHE_MIN_BYTES {
             self.encode_text_doc(text, &mut worker.scratch, out);
             return;
@@ -912,16 +953,7 @@ impl Tokenizer for Bpe {
     }
 
     fn decode(&self, ids: &[u32]) -> Result<Vec<u8>, Error> {
-        let mut size = 0usize;
-        for &id in ids {
-            let token = self.token_bytes(id).ok_or(Error::UnknownToken(id))?;
-            size = size.checked_add(token.len()).ok_or(Error::CountOverflow)?;
-        }
-        let mut out = Vec::with_capacity(size);
-        for &id in ids {
-            out.extend_from_slice(self.token_bytes(id).ok_or(Error::UnknownToken(id))?);
-        }
-        Ok(out)
+        self.decode_limited(ids, maplebpe_core::limits::MAX_DECODE_BYTES)
     }
 
     fn vocab_size(&self) -> usize {
@@ -1185,6 +1217,49 @@ mod tests {
     }
 
     #[test]
+    fn an_unbroken_run_beyond_the_piece_limit_is_refused_on_every_path() {
+        use maplebpe_core::Error;
+        use maplebpe_core::limits::MAX_PIECE_BYTES;
+
+        let huge = "a".repeat(MAX_PIECE_BYTES + 1);
+        let is_refused = |result: &Result<Vec<u32>, Error>| matches!(result, Err(Error::PieceTooLong { maximum }) if *maximum == MAX_PIECE_BYTES);
+
+        let plain = tiny(Security::default());
+        assert!(is_refused(&plain.encode(&huge)));
+        assert!(is_refused(&plain.encode_parallel(&huge, 1)));
+        assert!(is_refused(&plain.encode_parallel(&huge, 4)));
+        assert!(is_refused(&plain.encode_with_specials(&huge)));
+        let batch = plain.encode_batch(&[huge.as_str(), "abc", huge.as_str()], 2);
+        assert!(is_refused(&batch[0]));
+        assert_eq!(batch[1].as_ref().unwrap(), &vec![257]);
+        assert!(is_refused(&batch[2]));
+
+        // The segment paths (special-token parsing, hidden-character
+        // stripping) are limited the same way.
+        let parsing = tiny(Security {
+            parse_specials: true,
+            ..Security::default()
+        });
+        assert!(is_refused(&parsing.encode(&format!("<e>{huge}"))));
+        let stripping = tiny(Security {
+            hidden: HiddenPolicy::Strip,
+            ..Security::default()
+        });
+        assert!(is_refused(&stripping.encode(&huge)));
+
+        // Refusing leaves nothing behind: the buffer is empty, and the same
+        // thread encodes ordinary text correctly straight afterwards.
+        let mut out = vec![9, 9];
+        assert!(plain.encode_into(&huge, &mut out).is_err());
+        assert!(out.is_empty());
+        assert_eq!(plain.encode("abc").unwrap(), vec![257]);
+        assert_eq!(
+            plain.encode_parallel("abc abc", 4).unwrap(),
+            vec![257, 32, 257]
+        );
+    }
+
+    #[test]
     fn encode_into_leaves_the_buffer_empty_on_error() {
         let model = tiny(Security::default());
         let mut out = vec![1, 2, 3];
@@ -1225,6 +1300,53 @@ mod tests {
                                      fold={fold_spaces} threads={threads}"
                                 );
                             }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The parallel fast path checks each shard on its own. That is only
+    /// sound because every cut follows an ASCII character, which ends any run
+    /// of combining marks; this pins the result to the single-thread check
+    /// for hidden characters and mark stacks placed right at every cut.
+    #[test]
+    fn parallel_checks_match_the_single_thread_checks_next_to_every_cut() {
+        let multi = "Hello World, it's 2026! naïve café\tlet x = ab;\n".repeat(1800);
+        let single = "Hello World, it's 2026! naïve café let x = ab; ".repeat(1800);
+        let stack = "\u{301}".repeat(maplebpe_core::hidden::MAX_COMBINING_MARKS + 1);
+        let trained = Bpe::train("Hello World, it's 2026! naïve café ab;\n", 300, &[]).unwrap();
+        for pretokenizer in Pretokenizer::ALL {
+            let model = with_pretokenizer(&trained, pretokenizer);
+            for sample in [&multi, &single] {
+                let mut end = 0;
+                let cuts: Vec<usize> = model
+                    .split_for_parallel(sample, 32)
+                    .iter()
+                    .map(|shard| {
+                        end += shard.len();
+                        end
+                    })
+                    .collect();
+                if pretokenizer == Pretokenizer::Superword && sample == &single {
+                    // Superword shards only at newlines.
+                    assert_eq!(cuts.len(), 1);
+                    continue;
+                }
+                assert!(cuts.len() > 2, "{pretokenizer:?} did not shard");
+                for &cut in &cuts[..cuts.len() - 1] {
+                    for near in [cut - 1, cut] {
+                        let at = (near..).find(|&i| sample.is_char_boundary(i)).unwrap();
+                        for insert in [stack.as_str(), "\u{200B}"] {
+                            let text = format!("{}{insert}{}", &sample[..at], &sample[at..]);
+                            let sequential = model.encode_parallel(&text, 1).unwrap_err();
+                            let parallel = model.encode_parallel(&text, 8).unwrap_err();
+                            assert_eq!(
+                                parallel.to_string(),
+                                sequential.to_string(),
+                                "{pretokenizer:?} cut={cut} at={at}"
+                            );
                         }
                     }
                 }

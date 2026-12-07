@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use maplebpe_bpe::{Bpe, Config as BpeConfig, Training};
 use maplebpe_char::{CharTokenizer, Config as CharConfig};
-use maplebpe_core::error::{io_at, preview};
+use maplebpe_core::error::{display_path, io_at, preview};
 use maplebpe_core::{Error, Security, Tokenizer};
-use maplebpe_formats::Loaded;
+use maplebpe_formats::{Existing, Loaded};
 
 use crate::args::{
     CharTrainArgs, Command, DecodeArgs, DecodeInput, EncodeArgs, EncodeInput, ExportArgs, Fail,
@@ -71,7 +71,7 @@ async fn train(args: TrainArgs) -> Result<(), Fail> {
     })
     .await?;
 
-    maplebpe_formats::save_bpe_async(&output, &trained.model).await?;
+    maplebpe_formats::save_bpe_with_async(&output, &trained.model, existing(force)).await?;
     report_bpe(&trained, &output);
     Ok(())
 }
@@ -111,7 +111,7 @@ async fn char_train(args: CharTrainArgs) -> Result<(), Fail> {
     })
     .await?;
 
-    maplebpe_formats::save_char_async(&output, &model).await?;
+    maplebpe_formats::save_char_with_async(&output, &model, existing(force)).await?;
     status(&format!(
         "vocab size {}\nspecials {}\nunknown token {}\nwrote {}",
         model.vocab_size(),
@@ -119,7 +119,7 @@ async fn char_train(args: CharTrainArgs) -> Result<(), Fail> {
         model
             .unk_text()
             .map_or_else(|| "none".to_owned(), display_plain),
-        output.display()
+        display_path(&output)
     ));
     Ok(())
 }
@@ -173,7 +173,7 @@ fn check_model_security(path: &Path, security: Security, trust: bool) -> Result<
     Err(Fail::Failed(Error::Unsupported(format!(
         "{} relaxes the default security (hidden {}, parse-specials {}); pass \
          --trust-model-security if you trust this model file",
-        path.display(),
+        display_path(path),
         security.hidden.name(),
         security.parse_specials
     ))))
@@ -221,7 +221,7 @@ async fn decode(args: DecodeArgs) -> Result<(), Fail> {
             let (loaded, text) = tokio::try_join!(load_model(&model), read_text(&path, max))?;
             (
                 loaded,
-                parse_ids(&text, IdSource::Data(&path.display().to_string()))?,
+                parse_ids(&text, IdSource::Data(&display_path(&path)))?,
             )
         }
         DecodeInput::Ids(text) => {
@@ -428,7 +428,7 @@ async fn import(args: ImportArgs) -> Result<(), Fail> {
                 .await?
         }
     };
-    maplebpe_formats::save_bpe_async(&output, &model).await?;
+    maplebpe_formats::save_bpe_with_async(&output, &model, existing(force)).await?;
     report_bpe_model(&model, &output);
     Ok(())
 }
@@ -460,9 +460,19 @@ async fn export(args: ExportArgs) -> Result<(), Fail> {
             "note: tiktoken files hold no pretokenizer or specials; record `{pretokenizer_name}` and {special_count} special token(s) separately"
         )),
     }
-    maplebpe_formats::atomic_write_async(&output, &text).await?;
-    status(&format!("wrote {}", output.display()));
+    maplebpe_formats::atomic_write_with_async(&output, &text, existing(force)).await?;
+    status(&format!("wrote {}", display_path(&output)));
     Ok(())
+}
+
+/// Without `--force`, the output is written only if nothing is there when
+/// the file is created, so a file that appears during the work survives.
+const fn existing(force: bool) -> Existing {
+    if force {
+        Existing::Replace
+    } else {
+        Existing::Refuse
+    }
 }
 
 /// Check `output` before any expensive work: it must name a file (no trailing
@@ -480,14 +490,14 @@ fn check_output_now(output: &Path, inputs: &[PathBuf], force: bool) -> Result<()
     if ends_with_separator(output) {
         return refuse(format!(
             "--output {} names a directory; give a file path",
-            output.display()
+            display_path(output)
         ));
     }
     match std::fs::metadata(output) {
         Ok(meta) if meta.is_dir() => {
             return refuse(format!(
                 "--output {} is a directory; give a file path",
-                output.display()
+                display_path(output)
             ));
         }
         Ok(_) => {
@@ -495,15 +505,15 @@ fn check_output_now(output: &Path, inputs: &[PathBuf], force: bool) -> Result<()
                 if same_file(output, input) {
                     return refuse(format!(
                         "--output {} is also the input {}; writing it would destroy the input",
-                        output.display(),
-                        input.display()
+                        display_path(output),
+                        display_path(input)
                     ));
                 }
             }
             if !force {
                 return refuse(format!(
                     "--output {} already exists; pass --force to replace it",
-                    output.display()
+                    display_path(output)
                 ));
             }
         }
@@ -516,7 +526,7 @@ fn check_output_now(output: &Path, inputs: &[PathBuf], force: bool) -> Result<()
     };
     match std::fs::metadata(parent) {
         Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => refuse(format!("{} is not a directory", parent.display())),
+        Ok(_) => refuse(format!("{} is not a directory", display_path(parent))),
         Err(error) => Err(Fail::Failed(io_at(parent, error))),
     }
 }
@@ -546,8 +556,11 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Load a model with the settings its file asks for. Callers must pass the
+/// result through [`check_model_security`] before encoding with it, which
+/// refuses a file that relaxes the defaults unless the user trusts it.
 async fn load_model(path: &Path) -> Result<Loaded, Fail> {
-    Ok(maplebpe_formats::load_async(path).await?)
+    Ok(maplebpe_formats::load_trusted_async(path).await?)
 }
 
 /// Run CPU work on Tokio's blocking pool, reporting a panic or cancellation
@@ -595,7 +608,7 @@ fn report_bpe_model(model: &Bpe, output: &Path) {
         model.merges().len(),
         model.special_tokens().len(),
         model.pretokenizer().name(),
-        output.display()
+        display_path(output)
     ));
 }
 

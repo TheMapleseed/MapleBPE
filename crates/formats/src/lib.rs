@@ -27,13 +27,15 @@ pub mod async_io;
 pub mod tiktoken;
 
 pub use async_io::{
-    MAX_CONCURRENT_FILES, atomic_write_async, encode_batch_async, encode_bpe_async, load_async,
-    read_files_concurrently, read_limited_async, read_model_file_async, read_stdin_limited_async,
-    save_bpe_async, save_char_async,
+    MAX_CONCURRENT_FILES, atomic_write_async, atomic_write_with_async, encode_batch_async,
+    encode_bpe_async, load_async, load_trusted_async, read_files_concurrently, read_limited_async,
+    read_model_file_async, read_stdin_limited_async, save_bpe_async, save_bpe_with_async,
+    save_char_async, save_char_with_async,
 };
-pub use file::{atomic_write, read_limited, read_model_file};
+pub use file::{Existing, atomic_write, atomic_write_with, read_limited, read_model_file};
 pub use model_kdl::{
-    BPE_VERSION, CHAR_VERSION, bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl,
+    BPE_VERSION, CHAR_VERSION, bpe_from_kdl, bpe_from_kdl_trusted, bpe_to_kdl, char_from_kdl,
+    char_from_kdl_trusted, char_to_kdl,
 };
 
 /// A tokenizer loaded from a model file of either kind.
@@ -45,13 +47,38 @@ pub enum Loaded {
     Char(CharTokenizer),
 }
 
-/// Read a model file of either kind.
+/// Read a model file of either kind, **with secure settings whatever the file
+/// says**.
+///
+/// A model file is untrusted input, and its `security` node decides how
+/// untrusted text is encoded. This always returns a model that rejects hidden
+/// characters and does not parse special tokens out of text, even when the
+/// file asks to allow or strip hidden characters or to parse specials. (Space
+/// folding is kept, because it changes the ids a model produces and never
+/// admits anything.) The file is still fully validated.
+///
+/// To use a file's own security settings, call [`load_trusted`], and only for
+/// files you trust.
 pub fn load(path: impl AsRef<Path>) -> Result<Loaded, Error> {
     let text = read_model_file(path.as_ref())?;
     model_kdl::load(&text)
 }
 
-/// Read a model of either kind from KDL text already in memory.
+/// Read a model file of either kind, **honouring the `security` node in the
+/// file**, including one that allows or strips hidden characters or parses
+/// special tokens.
+///
+/// Only call this for a file you trust, or after checking
+/// [`Security::relaxes_defaults`](maplebpe_core::Security::relaxes_defaults)
+/// on the result and getting the caller's consent, as `bpe encode
+/// --trust-model-security` and the Python and Node bindings do.
+pub fn load_trusted(path: impl AsRef<Path>) -> Result<Loaded, Error> {
+    let text = read_model_file(path.as_ref())?;
+    model_kdl::load_trusted(&text)
+}
+
+/// Read a model of either kind from KDL text already in memory, with secure
+/// settings whatever the text says (see [`load`]).
 ///
 /// The text is validated exactly as [`load`] validates a file; only the size
 /// limit on reading differs, because the caller already holds the text.
@@ -59,14 +86,36 @@ pub fn load_str(text: &str) -> Result<Loaded, Error> {
     model_kdl::load(text)
 }
 
+/// Read a model of either kind from KDL text already in memory, honouring its
+/// `security` node (see [`load_trusted`]). Only for text you trust.
+pub fn load_str_trusted(text: &str) -> Result<Loaded, Error> {
+    model_kdl::load_trusted(text)
+}
+
 /// Write a BPE model to `path` as KDL.
 pub fn save_bpe(path: impl AsRef<Path>, model: &Bpe) -> Result<(), Error> {
     atomic_write(path.as_ref(), &bpe_to_kdl(model))
 }
 
+/// Write a BPE model to `path` as KDL, choosing what happens to an existing
+/// target (see [`atomic_write_with`]).
+pub fn save_bpe_with(path: impl AsRef<Path>, model: &Bpe, existing: Existing) -> Result<(), Error> {
+    atomic_write_with(path.as_ref(), &bpe_to_kdl(model), existing)
+}
+
 /// Write a character-level model to `path` as KDL.
 pub fn save_char(path: impl AsRef<Path>, model: &CharTokenizer) -> Result<(), Error> {
     atomic_write(path.as_ref(), &char_to_kdl(model))
+}
+
+/// Write a character-level model to `path` as KDL, choosing what happens to
+/// an existing target (see [`atomic_write_with`]).
+pub fn save_char_with(
+    path: impl AsRef<Path>,
+    model: &CharTokenizer,
+    existing: Existing,
+) -> Result<(), Error> {
+    atomic_write_with(path.as_ref(), &char_to_kdl(model), existing)
 }
 
 #[cfg(test)]

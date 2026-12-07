@@ -21,7 +21,10 @@ use maplebpe_bpe::Bpe;
 use maplebpe_char::{CharTokenizer, Config as CharConfig};
 use maplebpe_core::limits::{DEFAULT_MAX_CORPUS_BYTES, DEFAULT_MAX_INPUT_BYTES, MAX_THREADS};
 use maplebpe_core::{Error, Security, Tokenizer};
-use maplebpe_formats::{Loaded, bpe_to_kdl, char_to_kdl, load, load_str, save_bpe, save_char};
+use maplebpe_formats::{
+    Existing, Loaded, bpe_to_kdl, char_to_kdl, load_str_trusted, load_trusted, save_bpe_with,
+    save_char_with,
+};
 
 /// What went wrong, in terms a caller can act on.
 ///
@@ -149,7 +152,10 @@ impl From<Error> for BindingError {
             | Error::DuplicateSpecialToken(_)
             | Error::SpecialTokenTooLong { .. }
             | Error::TooManySpecialTokens { .. } => (ErrorKind::InvalidArgument, None, None),
-            Error::CountOverflow | Error::Pretokenize(_) => (ErrorKind::LimitExceeded, None, None),
+            Error::CountOverflow
+            | Error::OutputTooLarge { .. }
+            | Error::PieceTooLong { .. }
+            | Error::Pretokenize(_) => (ErrorKind::LimitExceeded, None, None),
             Error::Model(_) => (ErrorKind::InvalidModel, None, None),
             Error::Unsupported(_) => (ErrorKind::Unsupported, None, None),
             Error::Internal(_) => (ErrorKind::Internal, None, None),
@@ -243,7 +249,7 @@ impl Model {
     /// settings are weaker than the defaults is refused unless
     /// `trust_model_security` is true.
     pub fn load(path: &Path, trust_model_security: bool) -> Result<Self, BindingError> {
-        Self::admit(load(path)?, trust_model_security)
+        Self::admit(load_trusted(path)?, trust_model_security)
     }
 
     /// Read a model of either kind from KDL text, with the same checks as
@@ -259,7 +265,7 @@ impl Model {
                 ),
             ));
         }
-        Self::admit(load_str(text)?, trust_model_security)
+        Self::admit(load_str_trusted(text)?, trust_model_security)
     }
 
     /// Train a model from `text` with the recommended configuration.
@@ -324,24 +330,36 @@ impl Model {
 
     /// Write the model to `path` as KDL.
     ///
-    /// The write is atomic. An existing file is left alone and reported as an
-    /// error unless `overwrite` is true. New files are readable only by their
-    /// owner on Unix.
+    /// The write is atomic. An existing file (or symlink, even a dangling
+    /// one) is left alone and reported as an error unless `overwrite` is
+    /// true; that check happens when the file is created, so a file that
+    /// appears while the model is being written is not replaced either. New
+    /// files are readable only by their owner on Unix.
     pub fn save(&self, path: &Path, overwrite: bool) -> Result<(), BindingError> {
-        if !overwrite && std::fs::symlink_metadata(path).is_ok() {
-            return Err(BindingError::new(
-                ErrorKind::Io,
-                format!(
-                    "{} already exists; pass overwrite to replace it",
-                    maplebpe_core::error::preview(&path.display().to_string())
-                ),
-            ));
+        let existing = if overwrite {
+            Existing::Replace
+        } else {
+            Existing::Refuse
+        };
+        let saved = match &self.inner {
+            Loaded::Bpe(model) => save_bpe_with(path, model, existing),
+            Loaded::Char(model) => save_char_with(path, model, existing),
+        };
+        match saved {
+            Err(Error::Io { source, .. })
+                if existing == Existing::Refuse
+                    && source.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                Err(BindingError::new(
+                    ErrorKind::Io,
+                    format!(
+                        "{} already exists; pass overwrite to replace it",
+                        maplebpe_core::error::preview(&path.to_string_lossy())
+                    ),
+                ))
+            }
+            other => Ok(other?),
         }
-        match &self.inner {
-            Loaded::Bpe(model) => save_bpe(path, model)?,
-            Loaded::Char(model) => save_char(path, model)?,
-        }
-        Ok(())
     }
 
     /// Encode one text, applying the model's security policy.

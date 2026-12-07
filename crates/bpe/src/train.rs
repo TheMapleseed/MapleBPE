@@ -627,16 +627,20 @@ fn build_state(
         &entries,
         threads,
         Scratch::default,
-        |scratch, &(piece, _)| {
+        |scratch, &(piece, _)| -> Result<Vec<u32>, Error> {
             let mut ids = Vec::with_capacity(piece.len());
             table.encode_into(piece.as_bytes(), scratch, &mut ids);
-            ids
+            // The scratch is limited only by what the merge engine can
+            // address; a piece beyond that must not be silently dropped.
+            scratch.check_not_oversized()?;
+            Ok(ids)
         },
     );
 
     let mut words = Vec::with_capacity(entries.len());
     let mut pairs = Pairs::new();
     for ((_, freq), ids) in entries.into_iter().zip(encoded) {
+        let ids = ids?;
         let word_idx = words.len();
         pairs.observe(word_idx, &ids, freq)?;
         words.push(Word { ids, freq });

@@ -18,7 +18,7 @@ use maplebpe_char::CharTokenizer;
 use maplebpe_core::limits::MAX_MODEL_FILE_BYTES;
 use maplebpe_core::{Error, Tokenizer};
 
-use crate::file::{SharedBudget, atomic_write, read_bounded, read_stream};
+use crate::file::{Existing, SharedBudget, atomic_write_with, read_bounded, read_stream};
 use crate::{Loaded, bpe_to_kdl, char_to_kdl, model_kdl};
 
 /// Maximum number of files read at the same time by [`read_files_concurrently`],
@@ -150,16 +150,39 @@ pub async fn read_files_concurrently(
 ///
 /// Same behaviour as [`crate::atomic_write`].
 pub async fn atomic_write_async(path: &Path, contents: &str) -> Result<(), Error> {
+    atomic_write_with_async(path, contents, Existing::Replace).await
+}
+
+/// Write `contents` atomically to `path` on Tokio's blocking pool, choosing
+/// what happens to an existing target.
+///
+/// Same behaviour as [`crate::atomic_write_with`].
+pub async fn atomic_write_with_async(
+    path: &Path,
+    contents: &str,
+    existing: Existing,
+) -> Result<(), Error> {
     let path = path.to_path_buf();
     let contents = contents.to_owned();
-    blocking("write", move || atomic_write(&path, &contents)).await
+    blocking("write", move || {
+        atomic_write_with(&path, &contents, existing)
+    })
+    .await
 }
 
 /// Read and validate a model file asynchronously, parsing on Tokio's blocking
-/// pool so large models do not stall async I/O tasks.
+/// pool so large models do not stall async I/O tasks. Like [`crate::load`], the
+/// result has secure settings whatever the file's `security` node says.
 pub async fn load_async(path: impl AsRef<Path>) -> Result<Loaded, Error> {
     let text = read_model_file_async(path.as_ref()).await?;
     blocking("parse", move || model_kdl::load(&text)).await
+}
+
+/// Like [`load_async`], but honouring the file's `security` node (see
+/// [`crate::load_trusted`]). Only for files the caller trusts.
+pub async fn load_trusted_async(path: impl AsRef<Path>) -> Result<Loaded, Error> {
+    let text = read_model_file_async(path.as_ref()).await?;
+    blocking("parse", move || model_kdl::load_trusted(&text)).await
 }
 
 /// Format and write a BPE model to `path` as KDL asynchronously.
@@ -167,18 +190,38 @@ pub async fn load_async(path: impl AsRef<Path>) -> Result<Loaded, Error> {
 /// Formatting runs on Tokio's blocking pool on a copy of the model, so a large
 /// vocabulary does not stall async tasks.
 pub async fn save_bpe_async(path: impl AsRef<Path>, model: &Bpe) -> Result<(), Error> {
+    save_bpe_with_async(path, model, Existing::Replace).await
+}
+
+/// Like [`save_bpe_async`], choosing what happens to an existing target (see
+/// [`crate::atomic_write_with`]).
+pub async fn save_bpe_with_async(
+    path: impl AsRef<Path>,
+    model: &Bpe,
+    existing: Existing,
+) -> Result<(), Error> {
     let model = model.clone();
     let kdl = blocking("serialize", move || Ok(bpe_to_kdl(&model))).await?;
-    atomic_write_async(path.as_ref(), &kdl).await
+    atomic_write_with_async(path.as_ref(), &kdl, existing).await
 }
 
 /// Format and write a character-level model to `path` as KDL asynchronously.
 ///
 /// Formatting runs on Tokio's blocking pool on a copy of the model.
 pub async fn save_char_async(path: impl AsRef<Path>, model: &CharTokenizer) -> Result<(), Error> {
+    save_char_with_async(path, model, Existing::Replace).await
+}
+
+/// Like [`save_char_async`], choosing what happens to an existing target (see
+/// [`crate::atomic_write_with`]).
+pub async fn save_char_with_async(
+    path: impl AsRef<Path>,
+    model: &CharTokenizer,
+    existing: Existing,
+) -> Result<(), Error> {
     let model = model.clone();
     let kdl = blocking("serialize", move || Ok(char_to_kdl(&model))).await?;
-    atomic_write_async(path.as_ref(), &kdl).await
+    atomic_write_with_async(path.as_ref(), &kdl, existing).await
 }
 
 /// Encode `text` on Tokio's blocking pool (using [`Bpe::encode_parallel`] for

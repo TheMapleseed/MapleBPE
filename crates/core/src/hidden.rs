@@ -25,7 +25,7 @@
 //! `Default_Ignorable_Code_Point`, `Variation_Selector` and
 //! `Noncharacter_Code_Point`, which together are the invisible and
 //! non-text classes UTS #39 restricts in identifiers. On top of those it adds
-//! the blank-rendering characters U+2800 and U+1D159.
+//! the blank-rendering characters U+2800, U+16FE4 and U+1D159.
 //!
 //! Text is also limited to [`MAX_COMBINING_MARKS`] combining marks in a row.
 //! Longer stacks ("Zalgo" text) break filters and layout and have no
@@ -140,6 +140,7 @@ pub fn is_hidden(ch: char) -> bool {
         | 0xFFF9..=0xFFFB       // interlinear annotation controls
         | 0x110BD | 0x110CD     // kaithi number signs
         | 0x13430..=0x1343F     // egyptian hieroglyph format controls
+        | 0x16FE4               // khitan small script filler (blank glyph)
         | 0x1BCA0..=0x1BCA3     // shorthand format controls
         | 0x1D159               // musical symbol null notehead (blank glyph)
         | 0x1D173..=0x1D17A     // musical format controls
@@ -165,7 +166,7 @@ pub fn describe(ch: char) -> Option<&'static str> {
         0x061C | 0x200E | 0x200F | 0x202A..=0x202E | 0x2066..=0x2069 => "bidirectional control",
         0x200B..=0x200D | 0x2060..=0x2064 | 0xFEFF | 0x034F => "zero-width character",
         0x2028 | 0x2029 => "line or paragraph separator",
-        0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x2800 | 0x3164 | 0xFFA0 | 0x1D159 => {
+        0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x2800 | 0x3164 | 0xFFA0 | 0x16FE4 | 0x1D159 => {
             "blank-rendering character"
         }
         0xE000..=0xF8FF | 0xF0000..=0x10FFFF => "private-use character",
@@ -174,6 +175,30 @@ pub fn describe(ch: char) -> Option<&'static str> {
         }
         _ => "invisible format character",
     })
+}
+
+/// `text` with every control character (newlines and tabs included) and every
+/// [`is_hidden`] character written as `\u{..}`, so it can be shown in a
+/// one-line message, log, or terminal without moving the cursor, sending
+/// terminal escape sequences, reordering what follows, or hiding anything.
+///
+/// Returns the text unchanged, without allocating, when nothing needs escaping.
+#[must_use]
+pub fn escape_for_display(text: &str) -> Cow<'_, str> {
+    let needs_escape = |ch: char| ch.is_control() || is_hidden(ch);
+    let Some(first) = text.find(needs_escape) else {
+        return Cow::Borrowed(text);
+    };
+    let mut shown = String::with_capacity(text.len() + 8);
+    shown.push_str(&text[..first]);
+    for ch in text[first..].chars() {
+        if needs_escape(ch) {
+            shown.push_str(&format!("\\u{{{:x}}}", u32::from(ch)));
+        } else {
+            shown.push(ch);
+        }
+    }
+    Cow::Owned(shown)
 }
 
 /// Whether `ch` is a combining mark (`\p{M}`). Marks start at U+0300, so
@@ -190,12 +215,18 @@ enum Finding {
     Hidden { byte_offset: usize, ch: char },
     /// The combining mark that makes a run longer than [`MAX_COMBINING_MARKS`].
     Stacked { byte_offset: usize },
+    /// The scan stopped somewhere other than a character boundary. The text
+    /// is refused under every checking policy rather than passed unchecked.
+    Lost,
 }
 
 impl Finding {
-    const fn byte_offset(self) -> usize {
+    const fn byte_offset(self) -> Option<usize> {
         match self {
-            Finding::Hidden { byte_offset, .. } | Finding::Stacked { byte_offset } => byte_offset,
+            Finding::Hidden { byte_offset, .. } | Finding::Stacked { byte_offset } => {
+                Some(byte_offset)
+            }
+            Finding::Lost => None,
         }
     }
 
@@ -209,6 +240,7 @@ impl Finding {
                 byte_offset,
                 maximum: MAX_COMBINING_MARKS,
             },
+            Finding::Lost => Error::Internal("hidden-character scan lost its place in the text"),
         }
     }
 }
@@ -278,7 +310,9 @@ fn first_finding(text: &str) -> Option<Finding> {
             marks = 0;
             index = after_ascii;
         }
-        let rest = text.get(index..)?;
+        let Some(rest) = text.get(index..) else {
+            return Some(Finding::Lost);
+        };
         let mut consumed = rest.len();
         for (offset, ch) in rest.char_indices() {
             if ch.is_ascii() && ASCII_VISIBLE[ch as usize] {
@@ -323,11 +357,15 @@ pub fn apply(text: &str, policy: HiddenPolicy) -> Result<Cow<'_, str>, Error> {
     let Some(finding) = found else {
         return Ok(Cow::Borrowed(text));
     };
-    if policy == HiddenPolicy::Reject {
+    let Some(byte_offset) = finding
+        .byte_offset()
+        .filter(|_| policy == HiddenPolicy::Strip)
+    else {
         return Err(finding.into_error());
-    }
-    let byte_offset = finding.byte_offset();
-    let clean_prefix = text.get(..byte_offset).unwrap_or_default();
+    };
+    let Some(clean_prefix) = text.get(..byte_offset) else {
+        return Err(Finding::Lost.into_error());
+    };
     // The prefix holds no hidden characters, so its trailing marks are the
     // start of the run that the rest of the text continues.
     let mut marks = clean_prefix
@@ -339,7 +377,10 @@ pub fn apply(text: &str, policy: HiddenPolicy) -> Result<Cow<'_, str>, Error> {
     let notable = notable_bmp();
     let mut cleaned = String::with_capacity(text.len());
     cleaned.push_str(clean_prefix);
-    for ch in text.get(byte_offset..).unwrap_or_default().chars() {
+    let Some(rest) = text.get(byte_offset..) else {
+        return Err(Finding::Lost.into_error());
+    };
+    for ch in rest.chars() {
         if !is_notable(notable, ch) {
             marks = 0;
             cleaned.push(ch);
@@ -391,7 +432,7 @@ mod tests {
 
     /// Hidden characters outside every [`COVERED`] class: visible-category
     /// characters that render as blank space.
-    const BLANK_RENDERING: &[char] = &['\u{2800}', '\u{1D159}'];
+    const BLANK_RENDERING: &[char] = &['\u{2800}', '\u{16FE4}', '\u{1D159}'];
 
     #[test]
     fn every_invisible_unicode_class_is_hidden() {
@@ -437,6 +478,7 @@ mod tests {
         assert_eq!(describe('\u{202E}'), Some("bidirectional control"));
         assert_eq!(describe('\u{E0100}'), Some("variation selector"));
         assert_eq!(describe('\u{2800}'), Some("blank-rendering character"));
+        assert_eq!(describe('\u{16FE4}'), Some("blank-rendering character"));
         assert_eq!(describe('\u{2062}'), Some("zero-width character"));
         assert_eq!(describe('a'), None);
     }
@@ -455,7 +497,7 @@ mod tests {
             0xE0100, 0x00AD, 0x0007, 0x007F, 0xE000, 0xFFFF, 0x1FFFE, 0x0085, 0x0600, 0x06DD,
             0x070F, 0x0890, 0x08E2, 0x2028, 0x2029, 0xFFF0, 0x110BD, 0x110CD, 0x13430, 0x1343F,
             0x1D159, 0x2800, 0x115F, 0x1160, 0x3164, 0xFFA0, 0xE0001, 0xE007F, 0xE0080, 0xE01F0,
-            0xE0FFF,
+            0xE0FFF, 0x16FE4,
         ] {
             let ch = char::from_u32(code).unwrap();
             assert!(is_hidden(ch), "U+{code:04X} should be hidden");
@@ -579,6 +621,49 @@ mod tests {
             apply(text, HiddenPolicy::Reject).unwrap(),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn the_combining_mark_table_is_built_from_unicode_data() {
+        // An empty table would silently switch the stacked-mark limit off.
+        let marks = members(&super::COMBINING_MARKS);
+        assert!(marks.len() > 2000, "only {} combining marks", marks.len());
+        for ch in [
+            '\u{300}',
+            '\u{36F}',
+            '\u{903}',
+            '\u{20DD}',
+            '\u{1D165}',
+            '\u{E01EF}',
+        ] {
+            assert!(super::is_combining_mark(ch), "{ch:?}");
+        }
+        assert!(!super::is_combining_mark('a'));
+    }
+
+    #[test]
+    fn a_lost_scan_is_refused_by_every_checking_policy() {
+        assert!(matches!(
+            super::Finding::Lost.into_error(),
+            crate::Error::Internal(_)
+        ));
+        assert_eq!(super::Finding::Lost.byte_offset(), None);
+    }
+
+    #[test]
+    fn display_escaping_neutralizes_terminal_and_hidden_characters() {
+        let plain = "models/rust superword.kdl é 你";
+        assert!(matches!(
+            super::escape_for_display(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let hostile = "a\u{1b}]0;title\u{7}\nb\r\u{202E}c\u{E0041}\u{2800}\u{85}";
+        let shown = super::escape_for_display(hostile);
+        assert_eq!(
+            shown,
+            "a\\u{1b}]0;title\\u{7}\\u{a}b\\u{d}\\u{202e}c\\u{e0041}\\u{2800}\\u{85}"
+        );
+        assert!(!shown.chars().any(|ch| ch.is_control() || is_hidden(ch)));
     }
 
     #[test]

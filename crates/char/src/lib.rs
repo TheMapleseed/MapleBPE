@@ -473,16 +473,7 @@ impl Tokenizer for CharTokenizer {
     }
 
     fn decode(&self, ids: &[u32]) -> Result<Vec<u8>, Error> {
-        let mut size = 0usize;
-        for &id in ids {
-            let token = self.token_bytes(id).ok_or(Error::UnknownToken(id))?;
-            size = size.checked_add(token.len()).ok_or(Error::CountOverflow)?;
-        }
-        let mut out = Vec::with_capacity(size);
-        for &id in ids {
-            out.extend_from_slice(self.token_bytes(id).ok_or(Error::UnknownToken(id))?);
-        }
-        Ok(out)
+        self.decode_limited(ids, maplebpe_core::limits::MAX_DECODE_BYTES)
     }
 
     fn vocab_size(&self) -> usize {

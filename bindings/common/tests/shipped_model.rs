@@ -84,6 +84,33 @@ fn refuses_hidden_characters() {
     }
 }
 
+/// The training text had hidden characters removed and the trainer ran with
+/// `--hidden reject`, so no merged token can hold one. Single-byte tokens are
+/// skipped: the byte vocabulary has every byte, controls included.
+#[test]
+fn no_merged_token_contains_a_hidden_character() {
+    let model = model();
+    let mut checked = 0usize;
+    for id in 0..u32::try_from(VOCAB_SIZE).unwrap() {
+        let Some(bytes) = model.token_bytes(id) else {
+            continue;
+        };
+        if bytes.len() < 2 {
+            continue;
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let hidden = text
+            .chars()
+            .find(|&ch| maplebpe_core::hidden::is_hidden(ch));
+        assert!(hidden.is_none(), "token {id} holds {hidden:?}");
+        checked += 1;
+    }
+    assert!(
+        checked > VOCAB_SIZE / 2,
+        "only {checked} tokens were checked"
+    );
+}
+
 #[test]
 fn refuses_a_hidden_character_anywhere_in_a_batch() {
     let model = model();

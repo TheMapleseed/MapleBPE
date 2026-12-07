@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use maplebpe_core::Error;
-use maplebpe_core::error::io_at;
+use maplebpe_core::error::{display_path, io_at};
 use maplebpe_core::limits::MAX_MODEL_FILE_BYTES;
 
 /// Distinguishes temporary files created by this process at the same instant.
@@ -34,20 +34,60 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// permissions are copied to the temporary file before any data is written.
 /// Directory targets and paths ending in a separator are refused.
 pub fn atomic_write(path: &Path, contents: &str) -> Result<(), Error> {
+    atomic_write_with(path, contents, Existing::Replace)
+}
+
+/// What [`atomic_write_with`] does when something already exists at the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Existing {
+    /// Replace an existing file, keeping its permissions (see [`atomic_write`]).
+    Replace,
+    /// Fail with an [`Error::Io`] of kind [`ErrorKind::AlreadyExists`] if
+    /// anything (a file, a directory, or a symlink, even a dangling one) is at
+    /// the target.
+    Refuse,
+}
+
+/// Like [`atomic_write`], choosing what happens to an existing target.
+///
+/// With [`Existing::Refuse`] the target name is first claimed by creating it
+/// exclusively (owner-only on Unix), and the finished temporary file is then
+/// renamed over that claim. Checking for the file and writing it is
+/// therefore one step: a file that appears at the target while the contents
+/// are being written is never replaced. Until the rename, the claimed target
+/// is an empty file; if the write fails, the claim is removed.
+pub fn atomic_write_with(path: &Path, contents: &str, existing: Existing) -> Result<(), Error> {
     let (parent, file_name) = split_target(path)?;
-    let existing_permissions = match std::fs::metadata(path) {
-        Ok(meta) if meta.is_dir() => {
-            return Err(Error::Model(format!(
-                "{} is a directory, not a file",
-                path.display()
-            )));
+    let existing_permissions = match existing {
+        Existing::Refuse => {
+            claim_new(path)?;
+            None
         }
-        Ok(meta) => Some(meta.permissions()),
-        Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(io_at(path, err)),
+        Existing::Replace => match std::fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => {
+                return Err(Error::Model(format!(
+                    "{} is a directory, not a file",
+                    display_path(path)
+                )));
+            }
+            Ok(meta) => Some(meta.permissions()),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => return Err(io_at(path, err)),
+        },
+    };
+    let release_claim = || {
+        if existing == Existing::Refuse {
+            let _ = std::fs::remove_file(path);
+        }
     };
 
-    let (temporary, mut file) = create_temporary(parent, file_name)?;
+    let (temporary, mut file) = match create_temporary(parent, file_name) {
+        Ok(created) => created,
+        Err(err) => {
+            release_claim();
+            return Err(err);
+        }
+    };
     let written = (|| -> Result<(), Error> {
         if let Some(permissions) = existing_permissions {
             file.set_permissions(permissions)
@@ -63,9 +103,23 @@ pub fn atomic_write(path: &Path, contents: &str) -> Result<(), Error> {
         written.and_then(|()| std::fs::rename(&temporary, path).map_err(|err| io_at(path, err)))
     {
         let _ = std::fs::remove_file(&temporary);
+        release_claim();
         return Err(err);
     }
     sync_directory(parent)
+}
+
+/// Create `path` exclusively, failing if anything is already there. Symlinks
+/// are not followed, so a dangling one counts as existing.
+fn claim_new(path: &Path) -> Result<(), Error> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map(drop).map_err(|err| io_at(path, err))
 }
 
 /// The directory to write into and the file name, refusing paths that name a
@@ -80,7 +134,7 @@ fn split_target(path: &Path) -> Result<(&Path, &std::ffi::OsStr), Error> {
     let Some(file_name) = file_name else {
         return Err(Error::Model(format!(
             "{} does not name a file",
-            path.display()
+            display_path(path)
         )));
     };
     let parent = match path.parent() {
@@ -180,7 +234,7 @@ impl SharedBudget {
         if self.stop.load(Ordering::Relaxed) {
             return Err(Error::Model(format!(
                 "reading {} was stopped because another read failed",
-                path.display()
+                display_path(path)
             )));
         }
         let before = self.used.fetch_add(bytes, Ordering::Relaxed);
@@ -191,7 +245,7 @@ impl SharedBudget {
                 Err(Error::Model(format!(
                     "input exceeds the {}-byte total limit (while reading {})",
                     self.limit,
-                    path.display()
+                    display_path(path)
                 )))
             }
         }
@@ -208,7 +262,7 @@ pub(crate) fn read_bounded(
     let file = File::open(path).map_err(|err| io_at(path, err))?;
     let bytes = read_stream(file, max, budget, path)?;
     String::from_utf8(bytes)
-        .map_err(|_| Error::Model(format!("{} is not valid UTF-8", path.display())))
+        .map_err(|_| Error::Model(format!("{} is not valid UTF-8", display_path(path))))
 }
 
 /// Read all of `reader` into memory, refusing more than `max` bytes.
@@ -235,7 +289,7 @@ pub(crate) fn read_stream(
         if next > max {
             return Err(Error::Model(format!(
                 "{} exceeds the {max}-byte limit",
-                label.display()
+                display_path(label)
             )));
         }
         if let Some(budget) = budget {
@@ -308,6 +362,51 @@ mod tests {
         atomic_write(&path, "new").unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refusing_to_replace_is_checked_when_the_file_is_created() {
+        use super::{Existing, atomic_write_with};
+        use std::io::ErrorKind;
+        let dir = scratch("refuse");
+        let path = dir.join("model.kdl");
+        atomic_write_with(&path, "first", Existing::Refuse).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        let refused = atomic_write_with(&path, "second", Existing::Refuse).unwrap_err();
+        assert!(
+            matches!(&refused, maplebpe_core::Error::Io { source, .. } if source.kind() == ErrorKind::AlreadyExists),
+            "{refused}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        assert!(atomic_write_with(&dir, "x", Existing::Refuse).is_err());
+        atomic_write_with(&path, "third", Existing::Replace).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let fresh = dir.join("fresh.kdl");
+            atomic_write_with(&fresh, "new", Existing::Refuse).unwrap();
+            let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            // A dangling symlink counts as existing and is left alone.
+            let link = dir.join("dangling.kdl");
+            std::os::unix::fs::symlink(dir.join("nowhere"), &link).unwrap();
+            assert!(atomic_write_with(&link, "x", Existing::Refuse).is_err());
+            assert!(!dir.join("nowhere").exists());
+            assert!(
+                std::fs::symlink_metadata(&link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+        }
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .count();
+        assert_eq!(leftovers, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

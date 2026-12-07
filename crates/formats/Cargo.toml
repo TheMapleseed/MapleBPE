@@ -1,6 +1,6 @@
 [package]
 name = "maplebpe-formats"
-description = "Reads and writes tokenizers: KDL model files, Hugging Face tokenizer.json, and tiktoken vocabularies"
+description = "Reads and writes tokenizers: KDL model files and tiktoken vocabularies"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,6 @@ readme = "README.md"
 maplebpe-core.workspace = true
 maplebpe-bpe.workspace = true
 maplebpe-char.workspace = true
-serde_json.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]

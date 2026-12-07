@@ -10,9 +10,11 @@ command line.
 
 It trains and runs byte-level BPE (including
 `SuperBPE <https://arxiv.org/abs/2503.13423>`_ training) and a simple
-character-level tokenizer. It reads and writes Hugging Face ``tokenizer.json``
-files and OpenAI tiktoken vocabularies, so you can bring a model in, check it,
-and send it back out.
+character-level tokenizer. It reads and writes OpenAI tiktoken
+vocabularies, so you can bring a model in, check it, and send it back out. Its
+own model files are KDL. The libraries, the command-line tool and both bindings
+do not read or write JSON; only the benchmark crate builds JSON, in memory, to
+feed Hugging Face's ``tokenizers`` for comparison.
 
 Speed at a glance
 =================
@@ -318,13 +320,13 @@ You need Rust 1.88 or newer. The project uses edition 2024.
    cd MapleBPE
    cargo build --release -p maplebpe-cli      # the binary is ./target/release/bpe
 
-Use one of the shipped models, trained on the Rust standard library:
+Use the shipped model, a 1,048,576-token vocabulary trained on Rust code:
 
 .. code-block:: sh
 
-   bpe encode --model models/rust-std-superword-32k.kdl --text "fn main() {}"
+   bpe encode --model models/rust-superword.kdl --text "fn main() {}"
    # prints token ids; feed them back in to get the text again
-   bpe decode --model models/rust-std-superword-32k.kdl --ids <the ids from above>
+   bpe decode --model models/rust-superword.kdl --ids <the ids from above>
 
 Or train your own on any UTF-8 text:
 
@@ -464,10 +466,9 @@ What the command line can do
    * - ``bpe vocab``
      - Describe a model, and list every token and merge with ``--all``
    * - ``bpe import``
-     - Convert a Hugging Face ``tokenizer.json`` or a tiktoken vocabulary into a
-       ``.kdl`` model
+     - Convert a tiktoken vocabulary into a ``.kdl`` model
    * - ``bpe export``
-     - Write a BPE model out as Hugging Face or tiktoken
+     - Write a BPE model out as a tiktoken file
 
 Four pretokenizers are available: ``subword``, ``superword``, ``gpt2`` and
 ``cl100k``.
@@ -478,10 +479,10 @@ library would encode the same way.
 
 .. code-block:: sh
 
-   # Bring in the OpenAI cl100k vocabulary, then hand it to Hugging Face tooling
+   # Bring in the OpenAI cl100k vocabulary, then write it back out
    bpe import --format tiktoken --pretokenizer cl100k \
        --input cl100k_base.tiktoken --output cl100k.kdl
-   bpe export --format hf --model cl100k.kdl --output cl100k.json
+   bpe export --format tiktoken --model cl100k.kdl --output cl100k_copy.tiktoken
 
 Hidden characters
 =================
@@ -542,7 +543,6 @@ matches only plain spaces. If that matters to you, train with ``--fold-spaces``.
 It replaces every space separator (``Zs``) other than U+0020 with a plain space,
 both in the corpus and in everything the model later encodes. Special tokens are
 found in the original text before folding, so folding can never create one.
-Hugging Face export reproduces the folding with a ``Replace`` normalizer.
 tiktoken export is refused, because tiktoken cannot fold.
 
 Safety defaults
@@ -574,26 +574,69 @@ hostile:
 - **Error messages are safe to print.** Command-line arguments that are echoed
   back in an error have control and hidden characters escaped.
 
-Shipped models
-==============
+Shipped model
+=============
 
-``models/`` has two byte-level SuperBPE models trained on the source of Rust's
-``core`` and ``std`` libraries. They are a good fit for tokenizing Rust code, and
-less so for prose.
+There is one shipped model, ``models/rust-superword.kdl``: a byte-level SuperBPE
+vocabulary of **1,048,576 tokens** (the library's current maximum), trained on
+the Rust standard library and 1,555 permissively licensed crates. It is a good
+fit for tokenizing Rust code, and less so for prose. It refuses hidden
+characters like every default model. Its training text had 11,405 hidden characters
+removed before training (so its vocabulary holds none), and the trainer ran with
+the default ``--hidden reject``, which refuses any that were missed.
+
+Why one big vocabulary: on code the model has never seen, a bigger vocabulary
+means fewer tokens for the same text. This is a held-out experiment (10.7 MB of
+Rust from files left out of training, trained with the same method on a slightly
+different crate mix), not the shipped model itself:
 
 .. list-table::
    :header-rows: 1
 
-   * - File
-     - Vocabulary
-   * - ``models/rust-std-superword-32k.kdl``
-     - 32,000
-   * - ``models/rust-std-superword-128k.kdl``
-     - 128,000
+   * - Vocabulary
+     - Tokens for the held-out text
+     - Bytes per token
+   * - 32,000
+     - 3,183,462
+     - 3.53
+   * - 128,000
+     - 3,044,387
+     - 3.70
+   * - 256,000
+     - 3,004,204
+     - 3.74
+   * - 512,000
+     - 2,973,648
+     - 3.78
+   * - 1,000,000
+     - 2,907,108
+     - 3.87
 
-They are licensed GPL-3.0-or-later, and the training data is credited in
-`NOTICE <NOTICE>`_. To rebuild them, install the ``rust-src`` component
-(``rustup component add rust-src``) and run ``scripts/train-rust-std.sh``.
+The standard library alone cannot fill a vocabulary this large (it runs out of
+useful merges near 174,000, and nothing is gained past 128,000), which is why the
+model also trains on crates.
+
+Speed: a bigger table is a bigger working set, and encoding got slower as the
+vocabulary grew in the same experiment, from about 306 MB/s on all cores at
+32,000 to somewhere between 163 and 292 MB/s at about a million, with noise
+between runs. These are single-machine numbers on Apple Silicon, not the
+bare-metal x86_64 target, so measure it with ``scripts/bench.sh`` on the
+hardware you care about.
+
+What it was trained on is written down in ``models/training-data.kdl``: every
+crate's name, version, license, and archive sha256. Every crate has a
+permissive license (MIT, Apache-2.0, BSD, ISC, Zlib, Unlicense, 0BSD, CC0,
+Unicode). The model itself is licensed GPL-3.0-or-later, and the credits are in
+`NOTICE <NOTICE>`_.
+
+To rebuild it, install the ``rust-src`` component of the toolchain named in the
+manifest (``rustup component add rust-src``) and run
+``scripts/train-model.sh``. It downloads each crate from crates.io over HTTPS,
+refuses any archive whose sha256 differs from the manifest, and trains. With the
+archives already cached, the whole run took about 80 seconds on an Apple Silicon
+laptop; budget a few GB of memory. A run from an empty cache (all 1,555 archives downloaded and checked) produced a byte-identical model.
+``scripts/select-training-crates.sh`` regenerates the manifest from a local
+Cargo registry when you want to change the crate list.
 
 How the project is laid out
 ===========================
@@ -612,7 +655,7 @@ How the project is laid out
    * - ``maplebpe-char``
      - The character-level tokenizer
    * - ``maplebpe-formats``
-     - KDL, Hugging Face and tiktoken formats, and async file I/O
+     - KDL and tiktoken formats, and async file I/O
    * - ``maplebpe-cli``
      - The ``bpe`` command-line tool
    * - ``bindings/common``

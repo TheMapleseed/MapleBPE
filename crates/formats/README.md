@@ -1,7 +1,6 @@
 # maplebpe-formats
 
-Reads and writes MapleBPE tokenizers: KDL model files, Hugging Face
-`tokenizer.json` (byte-level BPE), and tiktoken vocabularies.
+Reads and writes MapleBPE tokenizers: KDL model files and tiktoken vocabularies.
 
 Every reader validates what it reads and refuses anything it cannot reproduce
 exactly. Every file read is size-limited, and every write goes through a

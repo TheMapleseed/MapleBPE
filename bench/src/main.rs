@@ -10,6 +10,8 @@
 
 #![forbid(unsafe_code)]
 
+mod hf_export;
+
 use std::error::Error;
 use std::fs;
 use std::hint::black_box;
@@ -382,7 +384,7 @@ fn load_tiktoken(path: &str, pretokenizer: Pretokenizer) -> BoxResult<tiktoken_r
 /// `tokenizer.json` string, run the upgrade pass (a no-op for current output,
 /// kept so the reader always gets the canonical form), and load it.
 fn build_hf(model: &Bpe) -> BoxResult<tokenizers::pipeline::Tokenizer> {
-    let json = maplebpe_formats::hf::export(model).map_err(|e| format!("{e}"))?;
+    let json = hf_export::export(model).map_err(|e| format!("{e}"))?;
     let canonical = tokenizers::canonicalize_str(&json).map_err(|e| format!("{e:?}"))?;
     Ok(tokenizers::from_json(&canonical).map_err(|e| format!("{e:?}"))?)
 }

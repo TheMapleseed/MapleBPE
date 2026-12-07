@@ -416,7 +416,6 @@ async fn import(args: ImportArgs) -> Result<(), Fail> {
     let text = maplebpe_formats::read_model_file_async(&input).await?;
 
     let model = match format {
-        ImportFormat::Hf => blocking(move || maplebpe_formats::hf::import(&text)).await?,
         ImportFormat::Tiktoken {
             pretokenizer,
             specials,
@@ -452,15 +451,14 @@ async fn export(args: ExportArgs) -> Result<(), Fail> {
     let special_count = model.special_tokens().len();
 
     let text = blocking(move || match format {
-        Format::Hf => maplebpe_formats::hf::export(&model),
         Format::Tiktoken => maplebpe_formats::tiktoken::export(&model),
     })
     .await?;
 
-    if format == Format::Tiktoken {
-        status(&format!(
+    match format {
+        Format::Tiktoken => status(&format!(
             "note: tiktoken files hold no pretokenizer or specials; record `{pretokenizer_name}` and {special_count} special token(s) separately"
-        ));
+        )),
     }
     maplebpe_formats::atomic_write_async(&output, &text).await?;
     status(&format!("wrote {}", output.display()));

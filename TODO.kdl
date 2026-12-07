@@ -138,3 +138,43 @@ todo-security-review "security review follow-ups from multithreading" {
         result "no behaviour change on live threads; clippy and tests clean"
     }
 }
+
+todo-model "one shipped model, 1,048,576 tokens" {
+    status "done, with open items"
+    change "replaced the 32k and 128k models with one model, models/rust-superword.kdl (vocabulary 1,048,576, the library maximum; hidden=reject). Trained on the Rust standard library and 1,555 permissively licensed crates, listed with versions, licenses and archive sha256 in models/training-data.kdl. scripts/train-model.sh rebuilds it and refuses any archive whose hash differs; scripts/select-training-crates.sh regenerates the list. scripts/train-rust-std.sh was removed."
+    capability {
+        reached "1,048,576 tokens: stopped on 'requested vocabulary size reached' in about 80 seconds on 444 MB of text"
+        std-only "the standard library alone (11.7 MB) runs out of mergeable pairs near 174,000 and gains nothing past 128,000"
+        held-out-bytes-per-token "32k 3.53, 128k 3.70, 256k 3.74, 512k 3.78, 1M 3.87 (10.7 MB of Rust left out of training, same method, slightly different crate mix)"
+    }
+    reproducibility "a run from a cold cache, downloading all 1,555 archives from crates.io and checking each sha256, produced a model byte-identical to the shipped file (about 5 minutes of download, then training)"
+    security "training text had hidden characters removed by scripts/train-model.sh (11,405 in this corpus; same set as is_hidden), then the trainer ran with --hidden reject, so it verifies the corpus. The old approach trained with --hidden strip and hand-edited the security line to reject; that was removed. Rebuilt model is byte-identical to the shipped file."
+    speed note="encode throughput fell as the vocabulary grew, from about 306 MB/s (32k, all cores) to between 163 and 292 MB/s (about 1M); single machine, Apple Silicon, noisy; not measured on bare-metal x86_64"
+    open {
+        item "measure encode speed against vocabulary size on bare-metal x86_64 with scripts/bench.sh"
+        item "raise MAX_VOCAB_SIZE (crates/core/src/limits.rs) if a larger vocabulary is wanted; the training data still had pairs left at 1,048,576"
+        item "the model is stored in Git LFS (.gitattributes). CI checks out with lfs: true in the rust, msrv and bindings jobs (6 fetches of 48 MB per run); watch the LFS bandwidth quota, or cache the LFS objects"
+        item "MAX_VOCAB_SIZE equals the shipped vocabulary, so there is no headroom; raise it before training anything larger"
+        item "the model takes about 0.6 s to load from KDL text on Apple Silicon, paid by every CLI call; a long-running caller loads it once"
+        item "held-out figures above come from an experiment, not from the shipped model, which was trained on everything; hold some crates out to report numbers for the shipped recipe"
+    }
+}
+
+todo-audit "serde_json advisories, 2026-12-07" {
+    status "done"
+    found "cargo audit failed on all three lockfiles: serde_json 1.0.154 and 1.0.156 had RUSTSEC-2026-0649 (RawValue from a map skips JSON validation) and RUSTSEC-2026-0650 (parsing a Value from untrusted input can overflow the stack), both published 2026-12-06. maplebpe-formats parses Hugging Face tokenizer.json with serde_json, so untrusted input reaches it."
+    fix "workspace requirement raised to serde_json 1.0.157 (the fixed version); Cargo.lock, bindings/python/Cargo.lock and bindings/node/Cargo.lock updated. cargo audit --deny warnings is clean in all three."
+    verified "workspace tests (252), clippy -D warnings, rustdoc -D warnings, cargo package (all six crates), Python binding (mypy strict, 20 tests), Node binding on linux/amd64 (23 tests), Rust 1.88 full suite, scripts/evaluate.sh"
+    open "CI runs cargo audit on every push, so a new advisory will fail it; decide whether to also run it on a schedule"
+    superseded-by "todo-no-json: the version bump was a stopgap; the code that parsed untrusted JSON was removed the same day"
+}
+
+todo-no-json "No JSON in shipped code, 2026-12-07" {
+    status "done"
+    decision "the project uses KDL; the Hugging Face tokenizer.json import/export was the only JSON in shipped code, so it was removed entirely (chosen by the maintainer)"
+    removed "crates/formats hf.rs and bytelevel.rs, the --format hf option of `bpe import` and `bpe export`, their tests and fuzz cases, and the serde_json dependency from the workspace, the formats crate, the maplebpe crate, the CLI and both bindings. Only the KDL model format and the tiktoken text format remain."
+    kept "bench/ (unpublished, separate lockfile) still needs tokenizer.json in memory to build the Hugging Face tokenizers reference; bench/src/hf_export.rs does that and is the only place serde_json is used"
+    effect "the advisories above no longer apply to any published crate; `--format hf` is now a usage error (exit 2)"
+    verified "workspace tests (236), clippy -D warnings including --no-default-features, rustdoc -D warnings, cargo audit in all three lockfiles, Rust 1.88, cargo package for all six crates, Python binding (mypy strict, 20 tests), Node binding on linux/amd64 (23 tests), scripts/evaluate.sh, bench parity against real cl100k"
+    note "cargo package reuses an extracted copy of an unchanged version number from a temporary registry keyed by the target directory; after changing a crate without a version bump, package with a fresh CARGO_TARGET_DIR or the old sources are verified instead of the new ones"
+}

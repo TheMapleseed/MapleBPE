@@ -1,14 +1,28 @@
 Notice
 
-The models in models/ were trained with this project's trainer on the source
-code of the Rust standard library: the core and std crates from the rust-src
-component of the Rust toolchain (rustc 1.100.0 when they were built).
-scripts/train-rust-std.sh rebuilds them from that source.
+The model in models/ (models/rust-superword.kdl) was trained with this
+project's trainer on source code from two places:
+
+  1. The Rust standard library: the core and std crates from the rust-src
+     component of the Rust toolchain named in models/training-data.kdl.
+  2. The crates listed in models/training-data.kdl, downloaded from crates.io.
+     Each entry gives the crate's name, version, license, and the sha256 of the
+     archive that was used. Every crate in the list is under a permissive
+     license (MIT, MIT-0, Apache-2.0, LLVM-exception, BSD-2-Clause,
+     BSD-3-Clause, ISC, Zlib, Unlicense, 0BSD, CC0-1.0, Unicode-3.0,
+     Unicode-DFS-2016). A crate with any other license, or none, was left out.
+
+scripts/train-model.sh rebuilds the model from that source, and
+scripts/select-training-crates.sh regenerates the list.
 
 Rust is copyright The Rust Project Developers and is dual-licensed under the
 Apache License, Version 2.0 and the MIT license, at your option. The license
-notice shipped with the toolchain is in share/doc/rust/COPYRIGHT.html.
+notice shipped with the toolchain is in share/doc/rust/COPYRIGHT.html. Each
+listed crate is copyright its authors under the license on its manifest line;
+the full license text and copyright notice of each crate are in its archive on
+crates.io.
 
-The trained vocabularies and merge tables are derived from that source text,
-so this notice accompanies them. Two code points (U+FE0F and U+200D) were
-removed from the training text; see scripts/train-rust-std.sh.
+The trained vocabulary and merge table are derived from that source text, so
+this notice accompanies them. They hold short byte sequences that are common
+across the training text, not the source files themselves. Hidden and invisible
+Unicode characters were removed from the training text before training.

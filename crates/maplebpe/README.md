@@ -13,9 +13,9 @@ let ids = model.encode("ab").unwrap();
 assert_eq!(model.decode_to_string(&ids).unwrap(), "ab");
 ```
 
-The `formats` feature (on by default) reads and writes KDL model files,
-Hugging Face `tokenizer.json`, and tiktoken vocabularies. Large inputs are
-encoded across every core, and the output is identical for every thread count.
+The `formats` feature (on by default) reads and writes KDL model files and
+tiktoken vocabularies. Large inputs are encoded across every core, and the output
+is identical for every thread count.
 
 Every crate published from this project uses `#![forbid(unsafe_code)]`.
 

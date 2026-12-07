@@ -4,11 +4,11 @@
 
 use maplebpe_bpe::{Bpe, Pretokenizer, Tokenizer};
 use maplebpe_char::{CharTokenizer, Config};
-use maplebpe_formats::{bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl, hf, tiktoken};
+use maplebpe_formats::{bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl, tiktoken};
 
 const CASES: u64 = 400;
 
-/// Characters that are meaningful to the KDL, JSON, and tiktoken parsers,
+/// Characters that are meaningful to the KDL and tiktoken parsers,
 /// plus multi-byte text and hidden characters.
 const PUNCTUATION: &[&str] = &[
     "{", "}", "[", "]", "(", ")", "\"", "\\", ":", ",", "=", "#", " ", "\n", "\r", "\t", "0", "1",
@@ -121,19 +121,6 @@ fn damaged_char_model_files_never_panic() {
 }
 
 #[test]
-fn damaged_hugging_face_json_never_panics() {
-    let model = Bpe::train(&"the cat sat on the mat\n".repeat(8), 300, &["<e>"]).unwrap();
-    let base = hf::export(&model).unwrap();
-    for seed in 1..=CASES {
-        let mut rng = Rng(seed ^ 0x51DE_0001);
-        let damaged = mutate(&mut rng, &base);
-        if let Ok(model) = hf::import(&damaged) {
-            exercise(&model);
-        }
-    }
-}
-
-#[test]
 fn damaged_tiktoken_files_never_panic() {
     let model = Bpe::train(&"the cat sat on the mat\n".repeat(8), 300, &[]).unwrap();
     let base = tiktoken::export(&model).unwrap();
@@ -155,7 +142,6 @@ fn garbage_never_panics_in_any_parser() {
             exercise(&model);
         }
         let _ = char_from_kdl(&text);
-        let _ = hf::import(&text);
         let _ = tiktoken::import(&text, Pretokenizer::Gpt2, Vec::new());
     }
 }

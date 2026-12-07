@@ -56,16 +56,15 @@ Usage:
       Describe a model. --all also lists every token, and for BPE models every
       merge.
 
-  bpe import --format <hf|tiktoken> --input <path> --output <model.kdl>
-             [--pretokenizer <name>] [--special <text>=<id>]...
-      Convert a Hugging Face tokenizer.json (byte-level BPE) or a tiktoken
-      vocabulary into a model file. tiktoken needs --pretokenizer, since its
-      files do not record one. Imports are refused unless they reproduce the
-      source exactly.
+  bpe import --format tiktoken --input <path> --output <model.kdl>
+             --pretokenizer <name> [--special <text>=<id>]...
+      Convert a tiktoken vocabulary into a model file. --pretokenizer is
+      required, since tiktoken files do not record one. Imports are refused
+      unless they reproduce the source exactly.
 
-  bpe export --format <hf|tiktoken> --model <model.kdl> --output <path>
-      Write a BPE model as a Hugging Face tokenizer.json or tiktoken file.
-      Exports are refused unless the target library would encode the same.
+  bpe export --format tiktoken --model <model.kdl> --output <path>
+      Write a BPE model as a tiktoken file. Exports are refused unless the
+      target library would encode the same.
 
   bpe help
 
@@ -223,8 +222,6 @@ pub struct VocabArgs {
 /// Foreign formats for `export`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-    /// Hugging Face `tokenizer.json`.
-    Hf,
     /// tiktoken vocabulary.
     Tiktoken,
 }
@@ -232,9 +229,6 @@ pub enum Format {
 /// Source format of `import`, with the settings only that format needs.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ImportFormat {
-    /// Hugging Face `tokenizer.json`, which records its own pretokenizer and
-    /// special tokens.
-    Hf,
     /// tiktoken vocabulary, which records neither.
     Tiktoken {
         /// Pretokenizer to pair with the vocabulary.
@@ -744,13 +738,6 @@ fn parse_import(args: &[String]) -> Result<Command, Fail> {
         specials.push((text.to_owned(), id));
     }
     let format = match (format, pretokenizer) {
-        (Format::Hf, None) if specials.is_empty() => ImportFormat::Hf,
-        (Format::Hf, _) => {
-            return Err(Fail::Usage(
-                "Hugging Face files record their pretokenizer and specials; drop --pretokenizer and --special"
-                    .to_owned(),
-            ));
-        }
         (Format::Tiktoken, Some(pretokenizer)) => ImportFormat::Tiktoken {
             pretokenizer,
             specials,
@@ -785,10 +772,9 @@ fn parse_export(args: &[String]) -> Result<Command, Fail> {
 
 fn parse_format(scanned: &Scanned) -> Result<Format, Fail> {
     match scanned.one("format")? {
-        Some("hf") => Ok(Format::Hf),
         Some("tiktoken") => Ok(Format::Tiktoken),
         Some(other) => Err(Fail::Usage(format!(
-            "--format must be hf or tiktoken, not `{}`",
+            "--format must be tiktoken, not `{}`",
             printable(other)
         ))),
         None => Err(Fail::Usage("--format is required".to_owned())),
@@ -926,9 +912,7 @@ mod tests {
         .unwrap() else {
             panic!("expected import");
         };
-        let ImportFormat::Tiktoken { specials, .. } = import.format else {
-            panic!("expected tiktoken");
-        };
+        let ImportFormat::Tiktoken { specials, .. } = import.format;
         assert_eq!(specials, vec![("a=b".to_owned(), 100257)]);
     }
 

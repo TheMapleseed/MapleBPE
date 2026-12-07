@@ -1,0 +1,2 @@
+# The shipped model is large and changes only when it is retrained; store it in Git LFS.
+models/rust-superword.kdl filter=lfs diff=lfs merge=lfs -text

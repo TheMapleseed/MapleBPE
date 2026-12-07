@@ -7,8 +7,8 @@
 //! * [`maplebpe::char`](crate::char): a character-level tokenizer.
 //! * [`maplebpe::core`](crate::core): the [`Tokenizer`] trait, [`Error`], and the
 //!   security policy.
-//! * `formats` (on by default): KDL model files, Hugging Face
-//!   `tokenizer.json`, and tiktoken vocabularies.
+//! * `formats` (on by default): KDL model files and tiktoken
+//!   vocabularies.
 //!
 //! Invisible and formatting characters are rejected by default, in training
 //! data and in every input that is encoded. See [`HiddenPolicy`] and

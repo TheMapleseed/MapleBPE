@@ -2,7 +2,6 @@
 //!
 //! * KDL model files, this workspace's own format: [`bpe_to_kdl`],
 //!   [`char_to_kdl`], and [`load`]. KDL is preferred over JSON and YAML.
-//! * Hugging Face `tokenizer.json` for byte-level BPE: [`hf`].
 //! * tiktoken vocabulary files: [`tiktoken`].
 //!
 //! Every reader validates what it reads and refuses anything it cannot
@@ -19,14 +18,12 @@ use maplebpe_char::CharTokenizer;
 use maplebpe_core::Error;
 
 mod base64;
-mod bytelevel;
 mod file;
 mod kdl;
 mod model_kdl;
 mod tokens;
 
 pub mod async_io;
-pub mod hf;
 pub mod tiktoken;
 
 pub use async_io::{

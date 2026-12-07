@@ -300,49 +300,33 @@ fn batch_encoding_prints_one_line_per_input_line() {
 }
 
 #[test]
-fn hugging_face_export_then_import_keeps_encodings() {
-    let dir = temp_dir("hf");
-    let model = dir.join("model.kdl");
-    let exported = dir.join("tokenizer.json");
-    let imported = dir.join("imported.kdl");
-    assert_ok(&run_with_stdin(
+fn the_hugging_face_format_is_not_supported() {
+    let dir = temp_dir("no-hf");
+    let model = train_small(&dir, &[]);
+    for args in [
         &[
-            "train",
-            "--vocab-size",
-            "300",
-            "--special",
-            "<|end|>",
-            "--output",
+            "export",
+            "--format",
+            "hf",
+            "--model",
             path_str(&model),
+            "--output",
+            path_str(&dir.join("out")),
+        ][..],
+        &[
+            "import",
+            "--format",
+            "hf",
+            "--input",
+            path_str(&model),
+            "--output",
+            path_str(&dir.join("out")),
         ],
-        "the cat sat on the mat, the dog sat too. "
-            .repeat(40)
-            .as_bytes(),
-    ));
-    assert_ok(&run(&[
-        "export",
-        "--format",
-        "hf",
-        "--model",
-        path_str(&model),
-        "--output",
-        path_str(&exported),
-    ]));
-    assert_ok(&run(&[
-        "import",
-        "--format",
-        "hf",
-        "--input",
-        path_str(&exported),
-        "--output",
-        path_str(&imported),
-    ]));
-    for probe in ["the cat", "dog sat too.", "héllo 你好"] {
-        let original = run(&["encode", "--model", path_str(&model), "--text", probe]);
-        let restored = run(&["encode", "--model", path_str(&imported), "--text", probe]);
-        assert_ok(&original);
-        assert_ok(&restored);
-        assert_eq!(stdout(&original), stdout(&restored), "{probe:?}");
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(!dir.join("out").exists(), "{args:?}");
     }
 }
 
@@ -545,7 +529,7 @@ fn outputs_that_would_destroy_an_input_or_are_directories_are_refused() {
     let export = run(&[
         "export",
         "--format",
-        "hf",
+        "tiktoken",
         "--model",
         path_str(&model),
         "--output",
@@ -630,11 +614,11 @@ fn data_errors_exit_one_and_usage_errors_exit_two() {
     let export = run(&[
         "export",
         "--format",
-        "hf",
+        "tiktoken",
         "--model",
         path_str(&char_model),
         "--output",
-        path_str(&dir.join("out.json")),
+        path_str(&dir.join("out.tiktoken")),
     ]);
     assert_eq!(export.status.code(), Some(1));
 
@@ -785,13 +769,13 @@ fn existing_outputs_need_force_to_be_replaced() {
 fn export_and_import_also_need_force() {
     let dir = temp_dir("force-export");
     let model = train_small(&dir, &[]);
-    let out = dir.join("out.json");
+    let out = dir.join("out.tiktoken");
     std::fs::write(&out, "existing").unwrap();
 
     let refused = run(&[
         "export",
         "--format",
-        "hf",
+        "tiktoken",
         "--model",
         path_str(&model),
         "--output",
@@ -804,7 +788,7 @@ fn export_and_import_also_need_force() {
         "export",
         "--force",
         "--format",
-        "hf",
+        "tiktoken",
         "--model",
         path_str(&model),
         "--output",

@@ -12,8 +12,8 @@ readme = "README.md"
 
 [features]
 default = ["formats"]
-# KDL model files, Hugging Face tokenizer.json, and tiktoken vocabularies.
-# Pulls in serde_json and a small Tokio runtime for the async file helpers.
+# KDL model files and tiktoken vocabularies. Pulls in a small Tokio runtime for
+# the async file helpers.
 formats = ["dep:maplebpe-formats"]
 
 [dependencies]

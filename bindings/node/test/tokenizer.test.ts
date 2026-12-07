@@ -135,6 +135,20 @@ describe("maplebpe", () => {
     assert.deepEqual(Array.from(bpe.decode([0xc3])), [0xc3]);
   });
 
+  it("checks decoded text for hidden characters", () => {
+    // Byte tokens spelling "ok" + U+E0068 (tag letter h).
+    const smuggled = Uint32Array.from([0x6f, 0x6b, 0xf3, 0xa0, 0x81, 0xa8]);
+    const error = thrown(() => bpe.decodeChecked(smuggled));
+    assert.ok(error instanceof HiddenCharacterError);
+    assert.equal(error.codepoint, 0xe0068);
+    assert.equal(bpe.decodeChecked(smuggled, { hidden: "strip" }), "ok");
+    const loneCr = thrown(() => bpe.decodeChecked(Uint32Array.from([0x61, 0x0d, 0x62])));
+    assert.ok(loneCr instanceof HiddenCharacterError);
+    assert.equal(loneCr.codepoint, 0x000d);
+    assert.ok(bpe.encode("a\r\nb"));
+    assert.throws(() => bpe.decodeChecked([97], { hidden: "nope" as "reject" }), InvalidArgumentError);
+  });
+
   it("never lets an id wrap around or change type", () => {
     // 2**32 would truncate to 0 (a valid id) if it reached the addon.
     assert.throws(() => bpe.decode([2 ** 32]), InvalidArgumentError);

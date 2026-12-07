@@ -19,6 +19,7 @@ export interface NativeModel {
   encodeBatch(texts: string[], threads: number): Uint32Array[];
   decode(ids: Uint32Array): Uint8Array;
   decodeStr(ids: Uint32Array): string;
+  decodeChecked(ids: Uint32Array, hidden: string): string;
 }
 
 /** What `require()` of the addon returns. */

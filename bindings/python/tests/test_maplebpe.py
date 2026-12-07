@@ -116,6 +116,21 @@ def test_decode_failures_are_typed(bpe: Tokenizer) -> None:
     assert bpe.decode([0xC3]) == b"\xc3"
 
 
+def test_decode_checked_refuses_hidden_output(bpe: Tokenizer) -> None:
+    # Byte tokens spell any sequence, including a Unicode tag character.
+    smuggled = list(b"ok\xf3\xa0\x81\xa8")  # U+E0068
+    with pytest.raises(HiddenCharacterError) as raised:
+        bpe.decode_checked(smuggled)
+    assert raised.value.codepoint == 0xE0068
+    assert bpe.decode_checked(smuggled, hidden="strip") == "ok"
+    with pytest.raises(HiddenCharacterError) as raised:
+        bpe.decode_checked(list(b"a\rb"))
+    assert raised.value.codepoint == 0x000D
+    assert bpe.encode("a\r\nb")  # Windows CRLF is fine
+    with pytest.raises(InvalidArgumentError):
+        bpe.decode_checked([97], hidden="nope")  # type: ignore[arg-type]
+
+
 def test_ids_out_of_range_use_standard_python_errors(bpe: Tokenizer) -> None:
     with pytest.raises(OverflowError):
         bpe.decode([-1])

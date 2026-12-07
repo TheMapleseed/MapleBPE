@@ -131,6 +131,20 @@ refuse "right-to-left override" "$(printf 'a\342\200\256b')"
 refuse "variation selector supplement" "$(printf 'a\363\240\204\200b')"
 refuse "braille pattern blank" "$(printf 'a\342\240\200b')"
 refuse "31 stacked combining marks" "$(printf 'e'; i=0; while [ "$i" -lt 31 ]; do printf '\314\201'; i=$((i + 1)); done)"
+refuse "lone carriage return" "$(printf 'a\rb')"
+# Windows CRLF is allowed; a lone CR is not.
+if ! "$BIN" encode --model "$WORK/superword.kdl" --text "$(printf 'a\r\nb')" >/dev/null 2>&1; then
+    fail "Windows CRLF was refused"
+else
+    pass "Windows CRLF is accepted"
+fi
+# Decoded text can be checked the same way.
+ids="$("$BIN" encode --model "$WORK/superword.kdl" --text "ok")"
+if "$BIN" decode --model "$WORK/superword.kdl" --ids "$ids" --check-hidden reject >/dev/null 2>&1; then
+    pass "decode --check-hidden accepts clean text"
+else
+    fail "decode --check-hidden refused clean text"
+fi
 
 echo "== damaged model files are refused without crashing"
 size="$(wc -c < "$WORK/superword.kdl" | tr -d ' ')"

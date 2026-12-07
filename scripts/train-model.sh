@@ -205,6 +205,9 @@ while (my $line = <STDIN>) {
     my $text = $line;
     utf8::decode($text) or die "training text is not valid UTF-8 (input line $.)\n";
     $removed += ($text =~ s/$hidden//g);
+    # A lone CR (not part of CRLF) is refused by the Rust filter; strip it here
+    # so the trainer does not fail on the same corpus.
+    $removed += ($text =~ s/\r(?!\n)//g);
     utf8::encode($text);
     print STDOUT $text;
 }

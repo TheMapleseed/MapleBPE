@@ -33,6 +33,11 @@
 //! Format as "significantly beyond what is required for any linguistic or
 //! technical usage".
 //!
+//! A carriage return (U+000D) is allowed only when it is immediately followed
+//! by a line feed (Windows `\r\n`). A lone CR moves a terminal cursor to the
+//! start of the line and can hide what was written before it; Unix `\n` and
+//! Windows `\r\n` are unaffected.
+//!
 //! Visible space lookalikes such as U+00A0 NO-BREAK SPACE and U+3000
 //! IDEOGRAPHIC SPACE are ordinary `\s` whitespace, which every pretokenizer
 //! already treats as whitespace, so they are not hidden.
@@ -215,6 +220,8 @@ enum Finding {
     Hidden { byte_offset: usize, ch: char },
     /// The combining mark that makes a run longer than [`MAX_COMBINING_MARKS`].
     Stacked { byte_offset: usize },
+    /// A carriage return not followed by a line feed.
+    LoneCr { byte_offset: usize },
     /// The scan stopped somewhere other than a character boundary. The text
     /// is refused under every checking policy rather than passed unchecked.
     Lost,
@@ -223,9 +230,9 @@ enum Finding {
 impl Finding {
     const fn byte_offset(self) -> Option<usize> {
         match self {
-            Finding::Hidden { byte_offset, .. } | Finding::Stacked { byte_offset } => {
-                Some(byte_offset)
-            }
+            Finding::Hidden { byte_offset, .. }
+            | Finding::Stacked { byte_offset }
+            | Finding::LoneCr { byte_offset } => Some(byte_offset),
             Finding::Lost => None,
         }
     }
@@ -240,6 +247,7 @@ impl Finding {
                 byte_offset,
                 maximum: MAX_COMBINING_MARKS,
             },
+            Finding::LoneCr { byte_offset } => Error::LoneCarriageReturn { byte_offset },
             Finding::Lost => Error::Internal("hidden-character scan lost its place in the text"),
         }
     }
@@ -272,22 +280,30 @@ fn is_notable(table: &[u64], ch: char) -> bool {
     }
 }
 
+/// Whether `byte` is visible ASCII that the bulk skip may jump over. Carriage
+/// return is excluded so each `\r` is inspected: only `\r\n` is allowed.
+#[inline]
+const fn skippable_ascii(byte: u8) -> bool {
+    matches!(byte, b'\t' | b'\n' | 0x20..=0x7E)
+}
+
 /// End of the visible ASCII run starting at `index`, 16 bytes at a time via a
-/// branchless inner loop that LLVM auto-vectorizes.
+/// branchless inner loop that LLVM auto-vectorizes. Stops before a carriage
+/// return so the lone-CR rule can look at what follows it.
 #[inline]
 fn skip_visible_ascii(bytes: &[u8], mut index: usize) -> usize {
     let (chunks, _) = bytes[index..].as_chunks::<16>();
     for chunk in chunks {
         let mut ok = true;
         for &b in chunk {
-            ok &= (0x20..0x7F).contains(&b) || b == b'\n' || b == b'\r' || b == b'\t';
+            ok &= skippable_ascii(b);
         }
         if !ok {
             break;
         }
         index += 16;
     }
-    while index < bytes.len() && ASCII_VISIBLE[usize::from(bytes[index])] {
+    while index < bytes.len() && skippable_ascii(bytes[index]) {
         index += 1;
     }
     index
@@ -315,6 +331,16 @@ fn first_finding(text: &str) -> Option<Finding> {
         };
         let mut consumed = rest.len();
         for (offset, ch) in rest.char_indices() {
+            if ch == '\r' {
+                marks = 0;
+                let next = rest.as_bytes().get(offset + 1).copied();
+                if next != Some(b'\n') {
+                    return Some(Finding::LoneCr {
+                        byte_offset: index + offset,
+                    });
+                }
+                continue;
+            }
             if ch.is_ascii() && ASCII_VISIBLE[ch as usize] {
                 consumed = offset;
                 break;
@@ -343,9 +369,10 @@ fn first_finding(text: &str) -> Option<Finding> {
 
 /// Apply `policy` to `text`.
 ///
-/// [`HiddenPolicy::Reject`] fails on the first hidden character or on a run of
-/// more than [`MAX_COMBINING_MARKS`] combining marks. [`HiddenPolicy::Strip`]
-/// removes hidden characters and every mark past the limit in each run.
+/// [`HiddenPolicy::Reject`] fails on the first hidden character, on a lone
+/// carriage return, or on a run of more than [`MAX_COMBINING_MARKS`] combining
+/// marks. [`HiddenPolicy::Strip`] removes hidden characters, lone carriage
+/// returns, and every mark past the limit in each run.
 ///
 /// Returns the text unchanged when there is nothing to reject or remove, so
 /// the common case does not allocate.
@@ -380,24 +407,42 @@ pub fn apply(text: &str, policy: HiddenPolicy) -> Result<Cow<'_, str>, Error> {
     let Some(rest) = text.get(byte_offset..) else {
         return Err(Finding::Lost.into_error());
     };
-    for ch in rest.chars() {
+    let bytes = rest.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        let Some(ch) = rest[pos..].chars().next() else {
+            return Err(Finding::Lost.into_error());
+        };
+        let width = ch.len_utf8();
+        if ch == '\r' {
+            marks = 0;
+            if bytes.get(pos + 1) == Some(&b'\n') {
+                cleaned.push('\r');
+            }
+            pos += width;
+            continue;
+        }
         if !is_notable(notable, ch) {
             marks = 0;
             cleaned.push(ch);
+            pos += width;
             continue;
         }
         if is_hidden(ch) {
+            pos += width;
             continue;
         }
         if is_combining_mark(ch) {
             marks += 1;
             if marks > MAX_COMBINING_MARKS {
+                pos += width;
                 continue;
             }
         } else {
             marks = 0;
         }
         cleaned.push(ch);
+        pos += width;
     }
     Ok(Cow::Owned(cleaned))
 }
@@ -502,6 +547,30 @@ mod tests {
             let ch = char::from_u32(code).unwrap();
             assert!(is_hidden(ch), "U+{code:04X} should be hidden");
         }
+    }
+
+    #[test]
+    fn a_carriage_return_is_allowed_only_before_a_line_feed() {
+        assert!(matches!(
+            apply("a\r\nb", HiddenPolicy::Reject).unwrap(),
+            std::borrow::Cow::Borrowed("a\r\nb")
+        ));
+        assert!(matches!(
+            apply("a\rb", HiddenPolicy::Reject).unwrap_err(),
+            crate::Error::LoneCarriageReturn { byte_offset: 1 }
+        ));
+        assert!(matches!(
+            apply("a\r", HiddenPolicy::Reject).unwrap_err(),
+            crate::Error::LoneCarriageReturn { byte_offset: 1 }
+        ));
+        assert_eq!(
+            apply("a\rb\r\nc\r", HiddenPolicy::Strip).unwrap(),
+            "ab\r\nc"
+        );
+        assert_eq!(apply("a\rb", HiddenPolicy::Allow).unwrap(), "a\rb");
+        // Windows line endings mixed with Unix ones stay.
+        let mixed = "line\r\nline\nline\r\n";
+        assert_eq!(apply(mixed, HiddenPolicy::Reject).unwrap(), mixed);
     }
 
     #[test]

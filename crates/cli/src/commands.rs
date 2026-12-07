@@ -210,6 +210,7 @@ async fn decode(args: DecodeArgs) -> Result<(), Fail> {
         model,
         input,
         raw,
+        check_hidden,
         max_input_bytes: max,
     } = args;
     let (loaded, ids) = match input {
@@ -231,7 +232,16 @@ async fn decode(args: DecodeArgs) -> Result<(), Fail> {
         }
     };
     let escape = !raw && std::io::stdout().is_terminal();
-    let escaped = blocking(move || stream_decoded(as_tokenizer(&loaded), &ids, escape)).await?;
+    let escaped = blocking(move || {
+        let tokenizer = as_tokenizer(&loaded);
+        if let Some(policy) = check_hidden {
+            let text = tokenizer.decode_checked(&ids, policy)?;
+            stream_decoded_bytes(text.as_bytes(), escape)
+        } else {
+            stream_decoded(tokenizer, &ids, escape)
+        }
+    })
+    .await?;
     if escaped > 0 {
         status(&format!(
             "note: {escaped} control, hidden, or invalid byte sequence(s) were shown escaped; pass --raw for the exact bytes"
@@ -261,6 +271,22 @@ fn stream_decoded(tokenizer: &dyn Tokenizer, ids: &[u32], escape: bool) -> Resul
         }
     }
     escaper.finish(&mut out)?;
+    out.flush()?;
+    Ok(escaper.escaped)
+}
+
+/// Write already-decoded `bytes` to stdout, with the same terminal escaping
+/// as [`stream_decoded`]. Used after `--check-hidden` has accepted the text.
+fn stream_decoded_bytes(bytes: &[u8], escape: bool) -> Result<usize, Fail> {
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(OUTPUT_BUFFER_BYTES, stdout.lock());
+    let mut escaper = TerminalEscaper::default();
+    if escape {
+        escaper.push(bytes, &mut out)?;
+        escaper.finish(&mut out)?;
+    } else {
+        out.write_all(bytes)?;
+    }
     out.flush()?;
     Ok(escaper.escaped)
 }

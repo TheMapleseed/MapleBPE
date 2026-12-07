@@ -77,6 +77,9 @@ fn shift_hidden_offset(err: Error, byte_base: usize) -> Error {
             byte_offset: byte_base.saturating_add(byte_offset),
             maximum,
         },
+        Error::LoneCarriageReturn { byte_offset } => Error::LoneCarriageReturn {
+            byte_offset: byte_base.saturating_add(byte_offset),
+        },
         other => other,
     }
 }

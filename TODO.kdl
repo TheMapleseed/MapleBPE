@@ -200,7 +200,7 @@ todo-code-review "code review: security, functionality, control flow, malicious 
         item "bindings/node/scripts/prepack.mjs on Windows"
         item "special-token matching is O(n x k); use aho-corasick"
         item "tiktoken import spends CPU before a failure is reported"
-        item "decode_checked is in the Rust library only; the Python and Node bindings and `bpe decode` do not expose it yet"
+        item "done in todo-decode-and-cr: decode_checked is exposed in Python, Node and `bpe decode --check-hidden`"
         item "per-thread caches keep plaintext fragments after use; add clear_thread_caches"
         item "a small model file can expand to a 256 MiB budget"
         item "CI: pip, maturin, pytest, mypy and cargo-audit are not pinned, and the toolchain is floating stable; bench/ has no cargo audit and no deny.toml; pinned action SHAs could not be verified offline"
@@ -234,11 +234,21 @@ todo-hidden-hardening "hidden-character filtering audit and hardening, 2026-12-0
     }
     verified "workspace tests (254) on stable and Rust 1.88, fmt, clippy -D warnings (also --no-default-features), rustdoc -D warnings, scripts/evaluate.sh, bindings-core (12 + 6), Python (mypy strict, 20 tests), Node on linux/amd64 (24 tests)"
     expansion-candidates {
-        item "expose decode_checked in Python, Node and `bpe decode --check-hidden`"
-        item "lone carriage return: CR not followed by LF overwrites a terminal line and hides what came before it"
+        item "done in todo-decode-and-cr: expose decode_checked; refuse lone carriage returns"
         item "unassigned code points (Cn): smuggling channel similar to tags; rejecting them can refuse text written for a newer Unicode version"
         item "styled letters (fullwidth, mathematical alphanumerics, enclosed and squared letters) that evade keyword filters"
         item "mixed-script words (UTS #39), such as Cyrillic letters inside a Latin word"
         item "space steganography with U+2000..U+200A and similar widths: fold_spaces already turns them into U+0020; consider making it the default for new models"
+        item "asciify / NFKC of styled letters is for the English omni-model stream consumer, not for MapleBPE defaults"
     }
+}
+
+todo-decode-and-cr "decode_checked exposed; lone carriage returns refused, 2026-12-07" {
+    status "done"
+    decision "for an English omni model, asciifying lookalikes belongs in the system that streams into alphanumerics, not in the tokenizer. MapleBPE adds only the two filter expansions that apply to every language: check decoded text, and refuse a lone CR."
+    fixed {
+        item "HiddenPolicy Reject/Strip refuse a carriage return not followed by a line feed (Error::LoneCarriageReturn). Windows CRLF and Unix LF are unchanged. scripts/train-model.sh strips lone CRs so the trainer does not fail on the same corpus."
+        item "Tokenizer::decode_checked is available from Python (decode_checked), Node (decodeChecked) and `bpe decode --check-hidden reject|strip`"
+    }
+    verified "workspace tests, scripts/evaluate.sh (lone CR refused, CRLF accepted, decode --check-hidden), Python and Node binding tests"
 }

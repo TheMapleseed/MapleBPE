@@ -19,6 +19,7 @@ use std::path::Path;
 
 use maplebpe_bpe::Bpe;
 use maplebpe_char::{CharTokenizer, Config as CharConfig};
+pub use maplebpe_core::HiddenPolicy;
 use maplebpe_core::limits::{DEFAULT_MAX_CORPUS_BYTES, DEFAULT_MAX_INPUT_BYTES, MAX_THREADS};
 use maplebpe_core::{Error, Security, Tokenizer};
 use maplebpe_formats::{
@@ -140,6 +141,11 @@ impl From<Error> for BindingError {
             ),
             Error::CombiningMarkRun { byte_offset, .. } => {
                 (ErrorKind::CombiningMarkRun, None, Some(*byte_offset))
+            }
+            // Same class of failure as a hidden character: the policy refuses
+            // the text. The code point is CR so callers can tell them apart.
+            Error::LoneCarriageReturn { byte_offset } => {
+                (ErrorKind::HiddenCharacter, Some(0x000D), Some(*byte_offset))
             }
             Error::UnknownToken(_) => (ErrorKind::UnknownToken, None, None),
             Error::InvalidUtf8 { valid_up_to } => {
@@ -400,6 +406,31 @@ impl Model {
     pub fn decode_string(&self, ids: &[u32]) -> Result<String, BindingError> {
         Ok(self.tokenizer().decode_to_string(ids)?)
     }
+
+    /// Decode, require valid UTF-8, and apply `policy` to the result.
+    ///
+    /// Encoding already checks input. Decoded text can still hold hidden
+    /// characters or a lone carriage return when the ids come from elsewhere
+    /// (for example a language-model output), because the byte tokens can
+    /// spell any byte sequence. Use this when a person or another system will
+    /// read the result.
+    pub fn decode_checked(
+        &self,
+        ids: &[u32],
+        policy: HiddenPolicy,
+    ) -> Result<String, BindingError> {
+        Ok(self.tokenizer().decode_checked(ids, policy)?)
+    }
+}
+
+/// Parse `"reject"`, `"strip"`, or `"allow"`.
+pub fn parse_hidden_policy(name: &str) -> Result<HiddenPolicy, BindingError> {
+    HiddenPolicy::from_name(name).ok_or_else(|| {
+        BindingError::invalid_argument(format!(
+            "hidden must be \"reject\", \"strip\", or \"allow\", not {}",
+            maplebpe_core::error::preview(name)
+        ))
+    })
 }
 
 fn check_threads(threads: usize) -> Result<(), BindingError> {
@@ -643,5 +674,31 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::CombiningMarkRun);
         assert!(error.byte_offset.is_some());
         let _: Loaded = maplebpe_formats::load_str(&model.to_kdl()).unwrap();
+    }
+
+    #[test]
+    fn decode_checked_refuses_hidden_output_and_lone_carriage_returns() {
+        let model = trained(ModelKind::Bpe);
+        // Byte tokens spell any sequence; a tag character is hidden output.
+        let smuggled: Vec<u32> = "ok\u{E0068}".bytes().map(u32::from).collect();
+        let error = model
+            .decode_checked(&smuggled, HiddenPolicy::Reject)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::HiddenCharacter);
+        assert_eq!(error.codepoint, Some(0xE0068));
+        assert_eq!(
+            model
+                .decode_checked(&smuggled, HiddenPolicy::Strip)
+                .unwrap(),
+            "ok"
+        );
+        let lone_cr: Vec<u32> = b"a\rb".iter().map(|&b| u32::from(b)).collect();
+        let error = model
+            .decode_checked(&lone_cr, HiddenPolicy::Reject)
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::HiddenCharacter);
+        assert_eq!(error.codepoint, Some(0x000D));
+        assert!(model.encode("a\rb").is_err());
+        assert!(model.encode("a\r\nb").is_ok());
     }
 }

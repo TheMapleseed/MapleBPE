@@ -23,7 +23,7 @@
 
 use std::path::Path;
 
-use maplebpe_bindings_core::{BindingError, Model as CoreModel, ModelKind};
+use maplebpe_bindings_core::{BindingError, Model as CoreModel, ModelKind, parse_hidden_policy};
 use napi::bindgen_prelude::{Uint8Array, Uint32Array};
 use napi::{Error, Result};
 use napi_derive::napi;
@@ -152,6 +152,16 @@ impl Model {
     #[napi]
     pub fn decode_str(&self, ids: Uint32Array) -> Result<String, String> {
         self.inner.decode_string(&ids).map_err(|e| fail(&e))
+    }
+
+    /// Decode, require valid UTF-8, and apply the hidden-character policy
+    /// named by `hidden` (`"reject"`, `"strip"`, or `"allow"`).
+    #[napi]
+    pub fn decode_checked(&self, ids: Uint32Array, hidden: String) -> Result<String, String> {
+        let policy = parse_hidden_policy(&hidden).map_err(|e| fail(&e))?;
+        self.inner
+            .decode_checked(&ids, policy)
+            .map_err(|e| fail(&e))
     }
 }
 

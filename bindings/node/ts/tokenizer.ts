@@ -33,6 +33,15 @@ export interface SaveOptions {
   readonly overwrite?: boolean;
 }
 
+/** Options for {@link Tokenizer.decodeChecked}. */
+export interface DecodeCheckedOptions {
+  /**
+   * What to do with hidden characters and lone carriage returns in the
+   * decoded text: `"reject"` (default), `"strip"`, or `"allow"`.
+   */
+  readonly hidden?: "reject" | "strip" | "allow";
+}
+
 /** Token ids, as accepted by `decode`. */
 export type Ids = Uint32Array | readonly number[];
 
@@ -264,6 +273,30 @@ export class Tokenizer {
   decodeString(ids: Ids): string {
     const checked = expectIds(ids);
     return guard(() => this.#model.decodeStr(checked));
+  }
+
+  /**
+   * Decode to text and apply the hidden-character policy.
+   *
+   * Encoding already refuses hidden characters in input. Decoded text can
+   * still hold them when `ids` come from elsewhere (for example a language
+   * model's output), because the byte tokens can spell any sequence.
+   */
+  decodeChecked(ids: Ids, options?: DecodeCheckedOptions): string {
+    const opts = expectOptions("options", options);
+    rejectUnknownOptions("options", opts, ["hidden"]);
+    const hidden =
+      opts["hidden"] === undefined
+        ? "reject"
+        : expectString("hidden", opts["hidden"]);
+    if (hidden !== "reject" && hidden !== "strip" && hidden !== "allow") {
+      throw new InvalidArgumentError(
+        "INVALID_ARGUMENT",
+        `hidden must be "reject", "strip", or "allow", not ${JSON.stringify(hidden)}`,
+      );
+    }
+    const checked = expectIds(ids);
+    return guard(() => this.#model.decodeChecked(checked, hidden));
   }
 
   /** The bytes of one token, or `null` if the id is not defined. */

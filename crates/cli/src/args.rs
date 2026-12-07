@@ -50,6 +50,8 @@ Usage:
       On a terminal, control, hidden, and invalid UTF-8 bytes are shown
       escaped; pipes and files get the exact bytes. Options:
         --raw                     write the exact bytes to a terminal too
+        --check-hidden <POLICY>   apply reject or strip to the decoded text
+                                  (hidden characters and lone carriage returns)
         --max-input-bytes <SIZE>  input size limit (default 1G)
 
   bpe vocab --model <model.kdl> [--all]
@@ -206,6 +208,8 @@ pub struct DecodeArgs {
     pub input: DecodeInput,
     /// Write exact bytes even when stdout is a terminal.
     pub raw: bool,
+    /// Apply this policy to the decoded text, or `None` to leave it unchecked.
+    pub check_hidden: Option<HiddenPolicy>,
     /// Input size limit in bytes.
     pub max_input_bytes: u64,
 }
@@ -676,7 +680,11 @@ fn parse_encode(args: &[String]) -> Result<Command, Fail> {
 }
 
 fn parse_decode(args: &[String]) -> Result<Command, Fail> {
-    let scanned = scan(args, &["model", "ids", "file", "max-input-bytes"], &["raw"])?;
+    let scanned = scan(
+        args,
+        &["model", "ids", "file", "max-input-bytes", "check-hidden"],
+        &["raw"],
+    )?;
     if scanned.has("help") {
         return Ok(Command::Help);
     }
@@ -690,10 +698,28 @@ fn parse_decode(args: &[String]) -> Result<Command, Fail> {
     } else {
         DecodeInput::Stdin
     };
+    let check_hidden = match scanned.one("check-hidden")? {
+        None => None,
+        Some("reject") => Some(HiddenPolicy::Reject),
+        Some("strip") => Some(HiddenPolicy::Strip),
+        Some("allow") => {
+            return Err(Fail::Usage(
+                "--check-hidden allow does nothing; omit --check-hidden, or use reject or strip"
+                    .to_owned(),
+            ));
+        }
+        Some(name) => {
+            return Err(Fail::Usage(format!(
+                "--check-hidden must be reject or strip, not `{}`",
+                printable(name)
+            )));
+        }
+    };
     Ok(Command::Decode(DecodeArgs {
         model,
         input,
         raw: scanned.has("raw"),
+        check_hidden,
         max_input_bytes: parse_max_input(&scanned, DEFAULT_MAX_INPUT_BYTES)?,
     }))
 }

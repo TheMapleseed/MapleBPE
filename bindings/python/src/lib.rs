@@ -14,7 +14,7 @@
 
 use std::path::PathBuf;
 
-use maplebpe_bindings_core::{BindingError, Model as CoreModel, ModelKind};
+use maplebpe_bindings_core::{BindingError, Model as CoreModel, ModelKind, parse_hidden_policy};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -147,6 +147,15 @@ impl Model {
     /// Concatenate the bytes of `ids` and require valid UTF-8.
     fn decode_str(&self, py: Python<'_>, ids: Vec<u32>) -> PyResult<String> {
         py.detach(|| self.inner.decode_string(&ids))
+            .map_err(|error| raise(py, &error))
+    }
+
+    /// Decode, require valid UTF-8, and apply the hidden-character policy
+    /// named by `hidden` (`"reject"`, `"strip"`, or `"allow"`).
+    #[pyo3(signature = (ids, hidden))]
+    fn decode_checked(&self, py: Python<'_>, ids: Vec<u32>, hidden: &str) -> PyResult<String> {
+        let policy = parse_hidden_policy(hidden).map_err(|error| raise(py, &error))?;
+        py.detach(|| self.inner.decode_checked(&ids, policy))
             .map_err(|error| raise(py, &error))
     }
 }

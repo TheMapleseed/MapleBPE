@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from typing import Literal
 
 from . import _native
+from .errors import InvalidArgumentError
 
 __all__ = ["Kind", "Tokenizer"]
 
@@ -139,6 +140,25 @@ class Tokenizer:
     def decode_str(self, ids: Sequence[int]) -> str:
         """Concatenate the bytes of ``ids`` and require valid UTF-8."""
         return self._model.decode_str(_ids(ids))
+
+    def decode_checked(
+        self,
+        ids: Sequence[int],
+        *,
+        hidden: Literal["reject", "strip", "allow"] = "reject",
+    ) -> str:
+        """Decode to text and apply the hidden-character policy.
+
+        Encoding already refuses hidden characters in input. Decoded text can
+        still hold them when ``ids`` come from elsewhere (for example a
+        language-model output), because the byte tokens can spell any sequence.
+        ``hidden`` is ``"reject"`` (default), ``"strip"``, or ``"allow"``.
+        """
+        if hidden not in ("reject", "strip", "allow"):
+            raise InvalidArgumentError(
+                f"hidden must be 'reject', 'strip', or 'allow', not {hidden!r}"
+            )
+        return self._model.decode_checked(_ids(ids), hidden)
 
     def token_bytes(self, token_id: int) -> bytes | None:
         """Bytes of one token, or ``None`` if the id is not defined."""

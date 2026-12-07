@@ -62,6 +62,14 @@ pub enum Error {
         /// The per-run cap.
         maximum: usize,
     },
+    /// Input held a carriage return (U+000D) that was not followed by a line
+    /// feed. A lone CR moves a terminal's cursor to the start of the line and
+    /// can hide what was written before it. Windows and Unix line endings
+    /// (`\r\n` and `\n`) are not this.
+    LoneCarriageReturn {
+        /// Byte offset of the carriage return.
+        byte_offset: usize,
+    },
     /// A frequency or a byte length overflowed.
     CountOverflow,
     /// `ids` contained a token id this tokenizer does not define.
@@ -153,6 +161,10 @@ impl std::fmt::Display for Error {
             } => write!(
                 f,
                 "more than {maximum} combining marks in a row at byte {byte_offset} are not allowed by the hidden-character policy"
+            ),
+            Error::LoneCarriageReturn { byte_offset } => write!(
+                f,
+                "a carriage return not followed by a line feed at byte {byte_offset} is not allowed by the hidden-character policy"
             ),
             Error::CountOverflow => write!(f, "a count or byte length overflowed"),
             Error::UnknownToken(id) => write!(f, "unknown token id {id}"),

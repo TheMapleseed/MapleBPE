@@ -763,12 +763,7 @@ impl Bpe {
         Ok(())
     }
 
-    fn encode_shard_worker(
-        &self,
-        shard: Shard<'_>,
-        worker: &mut BatchWorker,
-        ids: &mut Vec<u32>,
-    ) {
+    fn encode_shard_worker(&self, shard: Shard<'_>, worker: &mut BatchWorker, ids: &mut Vec<u32>) {
         match shard {
             Shard::Text(piece) => {
                 ids.reserve(piece.len() / 2);
@@ -1203,7 +1198,8 @@ mod tests {
     fn parallel_encoding_matches_for_every_pretokenizer_and_with_specials() {
         let line = "Hello World, it's 2026! naïve café\tlet  x = ab+abc;  <e> 你好 \u{00A0}end\n";
         let text = line.repeat(6000);
-        let single_line = "Hello World, it's 2026! naïve café let x = ab+abc; <e> 你好 end ".repeat(6000);
+        let single_line =
+            "Hello World, it's 2026! naïve café let x = ab+abc; <e> 你好 end ".repeat(6000);
         let trained = Bpe::train(&text, 400, &["<e>"]).unwrap();
         for pretokenizer in Pretokenizer::ALL {
             let rebuilt = with_pretokenizer(&trained, pretokenizer);

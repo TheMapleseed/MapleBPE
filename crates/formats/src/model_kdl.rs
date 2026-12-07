@@ -30,11 +30,11 @@
 //! The pretokenizer is one of a fixed set of names. A model file cannot
 //! supply its own regular expression.
 
-use tok_bpe::{Bpe, Merge, Parts as BpeParts, Pretokenizer};
-use tok_char::{CharTokenizer, Parts as CharParts};
-use tok_core::error::preview;
-use tok_core::limits::{BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_VOCAB_SIZE};
-use tok_core::{Error, HiddenPolicy, Security, SpecialToken};
+use maplebpe_bpe::{Bpe, Merge, Parts as BpeParts, Pretokenizer};
+use maplebpe_char::{CharTokenizer, Parts as CharParts};
+use maplebpe_core::error::preview;
+use maplebpe_core::limits::{BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_VOCAB_SIZE};
+use maplebpe_core::{Error, HiddenPolicy, Security, SpecialToken};
 
 use crate::Loaded;
 use crate::kdl::{Node, Value, Writer, parse_document, quoted};
@@ -578,9 +578,9 @@ fn prop_u32(node: &Node, name: &str) -> Result<u32, Error> {
 #[cfg(test)]
 mod tests {
     use super::{bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl};
-    use tok_bpe::{Bpe, Tokenizer};
-    use tok_char::{CharTokenizer, Config};
-    use tok_core::{HiddenPolicy, Security};
+    use maplebpe_bpe::{Bpe, Tokenizer};
+    use maplebpe_char::{CharTokenizer, Config};
+    use maplebpe_core::{HiddenPolicy, Security};
 
     #[test]
     fn bpe_round_trip_preserves_the_model() {
@@ -600,7 +600,10 @@ mod tests {
         assert!(kdl.contains("pretokenizer \"superword\""));
         assert!(kdl.contains("security hidden=\"reject\" parse-specials=0"));
         let restored = bpe_from_kdl(&kdl).unwrap();
-        assert_eq!(restored.pretokenizer(), tok_bpe::Pretokenizer::Superword);
+        assert_eq!(
+            restored.pretokenizer(),
+            maplebpe_bpe::Pretokenizer::Superword
+        );
         assert_eq!(restored.security(), Security::default());
         assert!(!kdl.contains("fold-spaces"));
     }
@@ -707,12 +710,12 @@ mod tests {
         for (byte, &id) in byte_ids.iter().enumerate() {
             tokens[id as usize] = Some(vec![byte as u8]);
         }
-        let model = Bpe::from_parts(tok_bpe::Parts {
+        let model = Bpe::from_parts(maplebpe_bpe::Parts {
             tokens,
             byte_ids,
             specials: vec![],
             merges: vec![],
-            pretokenizer: tok_bpe::Pretokenizer::Subword,
+            pretokenizer: maplebpe_bpe::Pretokenizer::Subword,
             security: Security::default(),
         })
         .unwrap();

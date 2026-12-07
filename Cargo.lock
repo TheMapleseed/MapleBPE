@@ -75,6 +75,71 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "maplebpe"
+version = "0.2.0"
+dependencies = [
+ "maplebpe-bpe",
+ "maplebpe-char",
+ "maplebpe-core",
+ "maplebpe-formats",
+]
+
+[[package]]
+name = "maplebpe-bindings-core"
+version = "0.2.0"
+dependencies = [
+ "maplebpe-bpe",
+ "maplebpe-char",
+ "maplebpe-core",
+ "maplebpe-formats",
+]
+
+[[package]]
+name = "maplebpe-bpe"
+version = "0.2.0"
+dependencies = [
+ "fancy-regex",
+ "maplebpe-core",
+]
+
+[[package]]
+name = "maplebpe-char"
+version = "0.2.0"
+dependencies = [
+ "maplebpe-core",
+]
+
+[[package]]
+name = "maplebpe-cli"
+version = "0.2.0"
+dependencies = [
+ "maplebpe-bpe",
+ "maplebpe-char",
+ "maplebpe-core",
+ "maplebpe-formats",
+ "tokio",
+]
+
+[[package]]
+name = "maplebpe-core"
+version = "0.2.0"
+dependencies = [
+ "rayon",
+ "regex-syntax",
+]
+
+[[package]]
+name = "maplebpe-formats"
+version = "0.2.0"
+dependencies = [
+ "maplebpe-bpe",
+ "maplebpe-char",
+ "maplebpe-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -82,9 +147,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro2"
@@ -192,51 +257,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "tok-bpe"
-version = "0.2.0"
-dependencies = [
- "fancy-regex",
- "tok-core",
-]
-
-[[package]]
-name = "tok-char"
-version = "0.2.0"
-dependencies = [
- "tok-core",
-]
-
-[[package]]
-name = "tok-cli"
-version = "0.2.0"
-dependencies = [
- "tok-bpe",
- "tok-char",
- "tok-core",
- "tok-formats",
- "tokio",
-]
-
-[[package]]
-name = "tok-core"
-version = "0.2.0"
-dependencies = [
- "rayon",
- "regex-syntax",
-]
-
-[[package]]
-name = "tok-formats"
-version = "0.2.0"
-dependencies = [
- "serde_json",
- "tok-bpe",
- "tok-char",
- "tok-core",
- "tokio",
 ]
 
 [[package]]

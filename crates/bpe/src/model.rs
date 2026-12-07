@@ -6,10 +6,10 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tok_core::error::preview;
-use tok_core::limits::{BYTE_VOCAB, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE};
-use tok_core::special::{CleanSegment, clean_segments, validate_contents};
-use tok_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer, parallel};
+use maplebpe_core::error::preview;
+use maplebpe_core::limits::{BYTE_VOCAB, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE};
+use maplebpe_core::special::{CleanSegment, clean_segments, validate_contents};
+use maplebpe_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer, parallel};
 
 use crate::merge::{MergeTable, STACK_LIMIT, Scratch, hash_bytes, short_eq};
 use crate::pretokenize::Pretokenizer;
@@ -939,7 +939,7 @@ impl Tokenizer for Bpe {
 mod tests {
     use super::{Bpe, Merge, Parts};
     use crate::pretokenize::Pretokenizer;
-    use tok_core::{HiddenPolicy, Security, SpecialToken, Tokenizer};
+    use maplebpe_core::{HiddenPolicy, Security, SpecialToken, Tokenizer};
 
     fn identity_bytes() -> Vec<Option<Vec<u8>>> {
         (0..=255u8).map(|b| Some(vec![b])).collect()
@@ -1248,7 +1248,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                tok_core::Error::HiddenCharacter {
+                maplebpe_core::Error::HiddenCharacter {
                     codepoint: 0x200B,
                     byte_offset
                 } if byte_offset == expected_offset

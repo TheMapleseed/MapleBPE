@@ -3,7 +3,7 @@
 //! Decoding is strict. It rejects characters outside the alphabet, misplaced
 //! or missing padding, and non-canonical trailing bits.
 
-use tok_core::Error;
+use maplebpe_core::Error;
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

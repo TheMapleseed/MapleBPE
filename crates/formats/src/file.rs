@@ -10,9 +10,9 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use tok_core::Error;
-use tok_core::error::io_at;
-use tok_core::limits::MAX_MODEL_FILE_BYTES;
+use maplebpe_core::Error;
+use maplebpe_core::error::io_at;
+use maplebpe_core::limits::MAX_MODEL_FILE_BYTES;
 
 /// Distinguishes temporary files created by this process at the same instant.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -259,7 +259,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("tok-formats-file-{}", std::process::id()))
+            .join(format!("maplebpe-formats-file-{}", std::process::id()))
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

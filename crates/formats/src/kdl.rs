@@ -13,8 +13,8 @@
 
 use std::fmt::Write as _;
 
-use tok_core::Error;
-use tok_core::limits::{MAX_SPECIAL_TOKENS, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
+use maplebpe_core::Error;
+use maplebpe_core::limits::{MAX_SPECIAL_TOKENS, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
 
 /// Deepest block nesting a model file may use.
 const MAX_DEPTH: usize = 4;

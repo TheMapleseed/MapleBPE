@@ -1,0 +1,29 @@
+[package]
+name = "maplebpe"
+description = "A tokenizer written from scratch in safe Rust: byte-level BPE with SuperBPE training, a character-level tokenizer, and strict handling of hidden Unicode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
+
+[features]
+default = ["formats"]
+# KDL model files, Hugging Face tokenizer.json, and tiktoken vocabularies.
+# Pulls in serde_json and a small Tokio runtime for the async file helpers.
+formats = ["dep:maplebpe-formats"]
+
+[dependencies]
+maplebpe-core.workspace = true
+maplebpe-bpe.workspace = true
+maplebpe-char.workspace = true
+maplebpe-formats = { workspace = true, optional = true }
+
+[lints]
+workspace = true
+
+[package.metadata.docs.rs]
+all-features = true

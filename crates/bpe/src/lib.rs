@@ -14,7 +14,7 @@
 //! work-stealing thread pool, and results do not depend on the thread count.
 //!
 //! ```
-//! use tok_bpe::{Bpe, Tokenizer};
+//! use maplebpe_bpe::{Bpe, Tokenizer};
 //!
 //! let model = Bpe::train("ab ab ab", 260, &[]).unwrap();
 //! let ids = model.encode("ab").unwrap();
@@ -33,7 +33,7 @@ mod scan;
 mod scanners;
 mod train;
 
+pub use maplebpe_core::Tokenizer;
 pub use model::{Bpe, Merge, Parts};
 pub use pretokenize::{Pretokenizer, pretokenize};
-pub use tok_core::Tokenizer;
 pub use train::{Config, MAX_SUPERWORD_WORDS, StopReason, Training, Transition};

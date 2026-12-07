@@ -4,7 +4,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasher, Hasher};
 
-use tok_core::{Error, parallel};
+use maplebpe_core::{Error, parallel};
 
 /// Maximum pretoken byte length handled entirely on the stack without touching
 /// heap scratch buffers. Covers virtually all natural-language and code words.

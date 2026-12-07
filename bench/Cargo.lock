@@ -559,6 +559,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "maplebpe-bench"
+version = "0.0.0"
+dependencies = [
+ "base64 0.22.1",
+ "maplebpe-bpe",
+ "maplebpe-core",
+ "maplebpe-formats",
+ "rustc-hash",
+ "tiktoken-rs",
+ "tokenizers",
+]
+
+[[package]]
+name = "maplebpe-bpe"
+version = "0.2.0"
+dependencies = [
+ "fancy-regex 0.20.2",
+ "maplebpe-core",
+]
+
+[[package]]
+name = "maplebpe-char"
+version = "0.2.0"
+dependencies = [
+ "maplebpe-core",
+]
+
+[[package]]
+name = "maplebpe-core"
+version = "0.2.0"
+dependencies = [
+ "rayon",
+ "regex-syntax",
+]
+
+[[package]]
+name = "maplebpe-formats"
+version = "0.2.0"
+dependencies = [
+ "maplebpe-bpe",
+ "maplebpe-char",
+ "maplebpe-core",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "mem_dbg"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -637,9 +684,9 @@ checksum = "947f833aaa585cf12b8ec7c0476c98784c49f33b861376ffc84ed92adebf2aba"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "plotters"
@@ -1104,53 +1151,6 @@ dependencies = [
  "bitcannon",
  "hifijson",
  "tk-encode",
-]
-
-[[package]]
-name = "tok-bench"
-version = "0.0.0"
-dependencies = [
- "base64 0.22.1",
- "rustc-hash",
- "tiktoken-rs",
- "tok-bpe",
- "tok-core",
- "tok-formats",
- "tokenizers",
-]
-
-[[package]]
-name = "tok-bpe"
-version = "0.2.0"
-dependencies = [
- "fancy-regex 0.20.2",
- "tok-core",
-]
-
-[[package]]
-name = "tok-char"
-version = "0.2.0"
-dependencies = [
- "tok-core",
-]
-
-[[package]]
-name = "tok-core"
-version = "0.2.0"
-dependencies = [
- "rayon",
- "regex-syntax",
-]
-
-[[package]]
-name = "tok-formats"
-version = "0.2.0"
-dependencies = [
- "serde_json",
- "tok-bpe",
- "tok-char",
- "tok-core",
- "tokio",
 ]
 
 [[package]]

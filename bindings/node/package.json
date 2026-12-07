@@ -1,0 +1,48 @@
+{
+  "name": "maplebpe",
+  "version": "0.2.0",
+  "description": "A strict, fast tokenizer: byte-level BPE with SuperBPE training, a character-level tokenizer, and hidden-Unicode rejection by default",
+  "license": "GPL-3.0-or-later",
+  "author": "TheMapleseed",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheMapleseed/MapleBPE.git",
+    "directory": "bindings/node"
+  },
+  "bugs": "https://github.com/TheMapleseed/MapleBPE/issues",
+  "keywords": ["tokenizer", "bpe", "superbpe", "nlp", "unicode", "typescript"],
+  "type": "commonjs",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "files": [
+    "dist",
+    "maplebpe.*.node",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build:native": "node scripts/build-native.mjs",
+    "build:ts": "tsc -p tsconfig.build.json",
+    "build": "npm run build:native && npm run build:ts",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.test.json && node --test dist-test/test/tokenizer.test.js",
+    "prepack": "node scripts/prepack.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}

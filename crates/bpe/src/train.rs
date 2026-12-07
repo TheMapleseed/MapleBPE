@@ -18,11 +18,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::fmt;
 
-use tok_core::limits::{
+use maplebpe_core::limits::{
     BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE,
 };
-use tok_core::special::validate_contents;
-use tok_core::{Error, HiddenPolicy, Security, SpecialToken, parallel};
+use maplebpe_core::special::validate_contents;
+use maplebpe_core::{Error, HiddenPolicy, Security, SpecialToken, parallel};
 
 use crate::merge::{IDENTITY_BYTE_IDS, MergeTable, Scratch};
 use crate::model::{Bpe, Merge, Parts};
@@ -92,7 +92,7 @@ pub struct Config<'a> {
     /// How hidden or invisible characters in the corpus are handled.
     pub hidden: HiddenPolicy,
     /// Whether space lookalikes are folded to U+0020 in the corpus and in
-    /// every input the trained model encodes (see [`tok_core::spaces`]).
+    /// every input the trained model encodes (see [`maplebpe_core::spaces`]).
     pub fold_spaces: bool,
     /// Worker threads for counting and encoding. `0` picks automatically.
     pub threads: usize,
@@ -659,8 +659,8 @@ mod tests {
     use super::{Pairs, StopReason, Transition, Word, pair_counts};
     use crate::model::{Bpe, Merge};
     use crate::pretokenize::Pretokenizer;
-    use tok_core::limits::{MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
-    use tok_core::{Error, Tokenizer};
+    use maplebpe_core::limits::{MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
+    use maplebpe_core::{Error, Tokenizer};
 
     fn plain(text: &str, vocab_size: usize, specials: &[&str]) -> Bpe {
         let config = super::Config {
@@ -846,7 +846,7 @@ mod tests {
         let text = line.repeat(20_000);
         for kind in [Pretokenizer::Subword, Pretokenizer::Superword] {
             let whole = kind.split(&text).unwrap();
-            let shards = tok_core::parallel::shard_at_newlines(&text, 7);
+            let shards = maplebpe_core::parallel::shard_at_newlines(&text, 7);
             assert!(shards.len() > 1, "test text must shard");
             let mut joined = Vec::new();
             for shard in shards {

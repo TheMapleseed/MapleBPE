@@ -1,7 +1,7 @@
-//! Encoding benchmark: tok-bpe against tiktoken-rs, Hugging Face tokenizers,
+//! Encoding benchmark: maplebpe-bpe against tiktoken-rs, Hugging Face tokenizers,
 //! and a naive minbpe-style reference, all on the same vocabulary.
 //!
-//! Usage: tok-bench <model.kdl> <cl100k_base.tiktoken> <text> [iterations]
+//! Usage: maplebpe-bench <model.kdl> <cl100k_base.tiktoken> <text> [iterations]
 //!
 //! The Hugging Face tokenizer is built in memory from the same `.kdl` model,
 //! so no `.json` file is written or read.
@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use rustc_hash::FxHashMap;
-use tok_bpe::{Bpe, Pretokenizer};
-use tok_core::Tokenizer;
+use maplebpe_bpe::{Bpe, Pretokenizer};
+use maplebpe_core::Tokenizer;
 
 type BoxResult<T> = Result<T, Box<dyn Error>>;
 
@@ -26,7 +26,7 @@ fn main() -> BoxResult<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
         return Err(
-            "usage: tok-bench <model.kdl> <cl100k_base.tiktoken> <text> [iterations]".into(),
+            "usage: maplebpe-bench <model.kdl> <cl100k_base.tiktoken> <text> [iterations]".into(),
         );
     }
     let iterations: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(5);
@@ -34,9 +34,9 @@ fn main() -> BoxResult<()> {
         return Err("iterations must be at least 1".into());
     }
 
-    let model = match tok_formats::load(&args[1])? {
-        tok_formats::Loaded::Bpe(model) => *model,
-        tok_formats::Loaded::Char(_) => return Err("expected a BPE model".into()),
+    let model = match maplebpe_formats::load(&args[1])? {
+        maplebpe_formats::Loaded::Bpe(model) => *model,
+        maplebpe_formats::Loaded::Char(_) => return Err("expected a BPE model".into()),
     };
     let text = fs::read_to_string(&args[3])?;
     let bytes = text.len() as f64;
@@ -64,7 +64,7 @@ fn main() -> BoxResult<()> {
     assert_eq!(
         model.encode_parallel(&text, 1)?,
         reference,
-        "tok-bpe 1-thread disagrees with default all-core encode"
+        "maplebpe-bpe 1-thread disagrees with default all-core encode"
     );
     assert_eq!(
         tiktoken.encode_ordinary(&text),
@@ -93,7 +93,7 @@ fn main() -> BoxResult<()> {
         .encode_batch(&lines, 0)
         .into_iter()
         .collect::<Result<_, _>>()?;
-    assert_eq!(ours_batch, ours_per_line, "tok-bpe encode_batch disagrees");
+    assert_eq!(ours_batch, ours_per_line, "maplebpe-bpe encode_batch disagrees");
     let hf_batch = hf
         .encode(
             lines.as_slice(),
@@ -121,7 +121,7 @@ fn main() -> BoxResult<()> {
 
     let mut reuse = Vec::new();
     report(
-        &format!("tok-bpe      doc   {threads:>2}t"),
+        &format!("maplebpe-bpe      doc   {threads:>2}t"),
         bytes,
         iterations,
         || {
@@ -131,20 +131,20 @@ fn main() -> BoxResult<()> {
                 .unwrap_or(0)
         },
     );
-    report("tok-bpe      1 thread ", bytes, iterations, || {
+    report("maplebpe-bpe      1 thread ", bytes, iterations, || {
         model
             .encode_parallel_into(&text, 1, &mut reuse)
             .map(|()| black_box(reuse.len()))
             .unwrap_or(0)
     });
     report(
-        &format!("tok-bpe      batch {threads:>2}t"),
+        &format!("maplebpe-bpe      batch {threads:>2}t"),
         bytes,
         iterations,
         || model.encode_batch(&lines, 0).len(),
     );
     report("  stage: hidden scan  ", bytes, iterations, || {
-        tok_core::hidden::apply(&text, tok_core::HiddenPolicy::Reject)
+        maplebpe_core::hidden::apply(&text, maplebpe_core::HiddenPolicy::Reject)
             .map(|clean| clean.len())
             .unwrap_or(0)
     });
@@ -192,7 +192,7 @@ fn main() -> BoxResult<()> {
 
     // Interleaved batch head-to-head, with each library's own parallelism on.
     paired(
-        "tok-bpe batch",
+        "maplebpe-bpe batch",
         || model.encode_batch(&lines, 0).len(),
         "huggingface batch",
         || {
@@ -208,7 +208,7 @@ fn main() -> BoxResult<()> {
         iterations,
     );
     paired(
-        "tok-bpe batch",
+        "maplebpe-bpe batch",
         || model.encode_batch(&lines, 0).len(),
         "tiktoken-rs batch",
         || parallel_lines(&lines, threads, |line| tiktoken.encode_ordinary(line).len()),
@@ -220,7 +220,7 @@ fn main() -> BoxResult<()> {
     let mut ours_buf = Vec::new();
     let mut hf_buf = Vec::new();
     paired(
-        "tok-bpe doc",
+        "maplebpe-bpe doc",
         || {
             model
                 .encode_into(&text, &mut ours_buf)
@@ -244,7 +244,7 @@ fn main() -> BoxResult<()> {
 
     // Interleaved, explicit single-thread head-to-head for reference.
     paired(
-        "tok-bpe 1t",
+        "maplebpe-bpe 1t",
         || {
             model
                 .encode_parallel_into(&text, 1, &mut ours_buf)
@@ -382,7 +382,7 @@ fn load_tiktoken(path: &str, pretokenizer: Pretokenizer) -> BoxResult<tiktoken_r
 /// `tokenizer.json` string, run the upgrade pass (a no-op for current output,
 /// kept so the reader always gets the canonical form), and load it.
 fn build_hf(model: &Bpe) -> BoxResult<tokenizers::pipeline::Tokenizer> {
-    let json = tok_formats::hf::export(model).map_err(|e| format!("{e}"))?;
+    let json = maplebpe_formats::hf::export(model).map_err(|e| format!("{e}"))?;
     let canonical = tokenizers::canonicalize_str(&json).map_err(|e| format!("{e:?}"))?;
     Ok(tokenizers::from_json(&canonical).map_err(|e| format!("{e:?}"))?)
 }

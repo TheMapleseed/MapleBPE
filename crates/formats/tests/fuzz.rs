@@ -2,9 +2,9 @@
 //! hostile input and must return an error or a model that works. It must never
 //! panic. Seeded, so every run checks the same inputs.
 
-use tok_bpe::{Bpe, Pretokenizer, Tokenizer};
-use tok_char::{CharTokenizer, Config};
-use tok_formats::{bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl, hf, tiktoken};
+use maplebpe_bpe::{Bpe, Pretokenizer, Tokenizer};
+use maplebpe_char::{CharTokenizer, Config};
+use maplebpe_formats::{bpe_from_kdl, bpe_to_kdl, char_from_kdl, char_to_kdl, hf, tiktoken};
 
 const CASES: u64 = 400;
 

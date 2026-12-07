@@ -1,10 +1,10 @@
 [package]
-name = "tok-bench"
+name = "maplebpe-bench"
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
-description = "Encoding benchmarks comparing tok-bpe with tiktoken-rs, Hugging Face tokenizers, and a naive reference"
+description = "Encoding benchmarks comparing maplebpe-bpe with tiktoken-rs, Hugging Face tokenizers, and a naive reference"
 publish = false
 
 # Not part of the main workspace: the reference crates are benchmarking
@@ -12,9 +12,9 @@ publish = false
 [workspace]
 
 [dependencies]
-tok-core = { path = "../crates/core" }
-tok-bpe = { path = "../crates/bpe" }
-tok-formats = { path = "../crates/formats" }
+maplebpe-core = { path = "../crates/core" }
+maplebpe-bpe = { path = "../crates/bpe" }
+maplebpe-formats = { path = "../crates/formats" }
 tiktoken-rs = "0.12.1"
 tokenizers = { version = "1.0.0-rc.5", features = ["regex"] }
 rustc-hash = "2.1.3"

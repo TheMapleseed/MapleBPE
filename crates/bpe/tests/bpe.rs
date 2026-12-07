@@ -1,11 +1,11 @@
 //! Integration tests for training, encoding, and the model's invariants.
 
-use tok_bpe::{
+use maplebpe_bpe::{
     Bpe, Config, MAX_SUPERWORD_WORDS, Merge, Parts, Pretokenizer, StopReason, Tokenizer,
     Transition, pretokenize,
 };
-use tok_core::limits::MAX_VOCAB_SIZE;
-use tok_core::{Error, HiddenPolicy, Security, SpecialToken};
+use maplebpe_core::limits::MAX_VOCAB_SIZE;
+use maplebpe_core::{Error, HiddenPolicy, Security, SpecialToken};
 
 /// Deterministic pseudo-English with enough distinct words that the subword
 /// stage fills its vocabulary before the transition. Common function words

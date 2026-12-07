@@ -1,8 +1,8 @@
 //! Randomized checks of the encoder: round trips, refusals, and parallel
 //! agreement. Seeded, so every run checks the same inputs.
 
-use tok_bpe::{Bpe, Tokenizer};
-use tok_core::hidden::{self, HiddenPolicy, is_hidden};
+use maplebpe_bpe::{Bpe, Tokenizer};
+use maplebpe_core::hidden::{self, HiddenPolicy, is_hidden};
 
 const CASES: u64 = 300;
 

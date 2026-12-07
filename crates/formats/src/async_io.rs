@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 
-use tok_bpe::Bpe;
-use tok_char::CharTokenizer;
-use tok_core::limits::MAX_MODEL_FILE_BYTES;
-use tok_core::{Error, Tokenizer};
+use maplebpe_bpe::Bpe;
+use maplebpe_char::CharTokenizer;
+use maplebpe_core::limits::MAX_MODEL_FILE_BYTES;
+use maplebpe_core::{Error, Tokenizer};
 
 use crate::file::{SharedBudget, atomic_write, read_bounded, read_stream};
 use crate::{Loaded, bpe_to_kdl, char_to_kdl, model_kdl};
@@ -213,7 +213,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use tok_bpe::{Bpe, Tokenizer};
+    use maplebpe_bpe::{Bpe, Tokenizer};
 
     use super::{
         atomic_write_async, encode_batch_async, encode_bpe_async, load_async,
@@ -223,7 +223,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("tok-formats-async-{}", std::process::id()))
+            .join(format!("maplebpe-formats-async-{}", std::process::id()))
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -254,8 +254,11 @@ mod tests {
         assert_eq!(batch[0].as_ref().unwrap(), &model.encode("red").unwrap());
         assert_eq!(batch[1].as_ref().unwrap(), &model.encode("blue").unwrap());
 
-        let char_model =
-            tok_char::CharTokenizer::train("hello world", &tok_char::Config::new(40, &[])).unwrap();
+        let char_model = maplebpe_char::CharTokenizer::train(
+            "hello world",
+            &maplebpe_char::Config::new(40, &[]),
+        )
+        .unwrap();
         let char_path = dir.join("char.kdl");
         save_char_async(&char_path, &char_model).await.unwrap();
         let Loaded::Char(loaded_char) = load_async(&char_path).await.unwrap() else {

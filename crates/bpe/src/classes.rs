@@ -1,11 +1,11 @@
 //! Unicode character classes for the hand-written pretokenizers.
 //!
-//! The tables come from [`tok_core::unicode`], built from the same Unicode data the regex engines use,
+//! The tables come from [`maplebpe_core::unicode`], built from the same Unicode data the regex engines use,
 //! so these classes match `\p{L}`, `\p{N}`, `\p{M}`, `\s`, and the subword
 //! letter subsets exactly. ASCII takes an inline fast path and never touches
 //! the tables.
 
-use tok_core::unicode::CharClass;
+use maplebpe_core::unicode::CharClass;
 
 static LETTERS: CharClass = CharClass::new(r"\p{L}");
 static NUMBERS: CharClass = CharClass::new(r"\p{N}");

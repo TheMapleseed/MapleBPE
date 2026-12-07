@@ -5,6 +5,8 @@ members = [
     "crates/char",
     "crates/formats",
     "crates/cli",
+    "crates/maplebpe",
+    "bindings/common",
 ]
 resolver = "3"
 
@@ -12,14 +14,19 @@ resolver = "3"
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
-publish = false
 license = "GPL-3.0-or-later"
+repository = "https://github.com/TheMapleseed/MapleBPE"
+keywords = ["tokenizer", "bpe", "superbpe", "nlp", "unicode"]
+categories = ["text-processing", "algorithms"]
 
 [workspace.dependencies]
-tok-core = { path = "crates/core" }
-tok-bpe = { path = "crates/bpe" }
-tok-char = { path = "crates/char" }
-tok-formats = { path = "crates/formats" }
+# Path plus version: the path is used inside this repository, and the version
+# is what crates.io resolves after publishing. Publish in dependency order:
+# core, then bpe and char, then formats, then maplebpe and cli.
+maplebpe-core = { version = "0.2.0", path = "crates/core" }
+maplebpe-bpe = { version = "0.2.0", path = "crates/bpe" }
+maplebpe-char = { version = "0.2.0", path = "crates/char" }
+maplebpe-formats = { version = "0.2.0", path = "crates/formats" }
 fancy-regex = "0.20.2"
 rayon = "1.12"
 regex-syntax = "0.8"

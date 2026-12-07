@@ -1,0 +1,18 @@
+[package]
+name = "maplebpe-bindings-core"
+description = "Shared logic for the MapleBPE Python and TypeScript bindings: safe model loading, limits, and error classification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# Used only by the bindings in this repository; never published on its own.
+publish = false
+
+[dependencies]
+maplebpe-core.workspace = true
+maplebpe-bpe.workspace = true
+maplebpe-char.workspace = true
+maplebpe-formats.workspace = true
+
+[lints]
+workspace = true

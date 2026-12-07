@@ -1,0 +1,37 @@
+[package]
+name = "maplebpe-python"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+description = "Native extension behind the maplebpe Python package"
+readme = "README.md"
+# Shipped to PyPI as a wheel built by maturin, never to crates.io.
+publish = false
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+# Not part of the main workspace: the Python toolchain builds this crate, and
+# PyO3 stays out of the library dependency tree.
+[workspace]
+
+[dependencies]
+maplebpe-bindings-core = { path = "../common" }
+# abi3: one wheel per platform works on every Python from 3.9 on.
+pyo3 = { version = "0.30", features = ["abi3-py39", "extension-module"] }
+
+[lints.rust]
+# PyO3 0.30 compiles under forbid, so this crate keeps the guarantee that the
+# rest of the project makes.
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

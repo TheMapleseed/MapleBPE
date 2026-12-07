@@ -10,7 +10,7 @@
 //! Characters outside the vocabulary encode to the unknown token. A tokenizer
 //! without an unknown token refuses such text instead of dropping it.
 //!
-//! Hidden and invisible characters (see [`tok_core::hidden`]) never become
+//! Hidden and invisible characters (see [`maplebpe_core::hidden`]) never become
 //! vocabulary entries, whatever the policy. The policy decides only whether
 //! such characters in input are rejected, stripped, or passed through.
 
@@ -20,10 +20,10 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use tok_core::error::preview;
-use tok_core::limits::{MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE};
-use tok_core::special::{CleanSegment, clean_segments, validate_contents};
-use tok_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer, hidden, parallel};
+use maplebpe_core::error::preview;
+use maplebpe_core::limits::{MAX_VOCAB_SIZE, MAX_VOCAB_STORAGE};
+use maplebpe_core::special::{CleanSegment, clean_segments, validate_contents};
+use maplebpe_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer, hidden, parallel};
 
 /// Corpus bytes per counting shard, as in the BPE trainer.
 const TARGET_SHARD_BYTES: usize = 256 * 1024;
@@ -43,7 +43,7 @@ pub struct Config<'a> {
     /// How hidden or invisible characters in the corpus are handled.
     pub hidden: HiddenPolicy,
     /// Whether space lookalikes are folded to U+0020 in the corpus and in
-    /// every input the trained model encodes (see [`tok_core::spaces`]).
+    /// every input the trained model encodes (see [`maplebpe_core::spaces`]).
     pub fold_spaces: bool,
     /// Worker threads for counting. `0` picks automatically.
     pub threads: usize,
@@ -106,7 +106,7 @@ impl CharTokenizer {
     /// Ids must be unique and below [`MAX_VOCAB_SIZE`]. Characters must be
     /// distinct and not hidden. Special and unknown token texts must be
     /// distinct and pass the special-token checks (non-empty, at most
-    /// [`MAX_TOKEN_BYTES`](tok_core::limits::MAX_TOKEN_BYTES), no hidden
+    /// [`MAX_TOKEN_BYTES`](maplebpe_core::limits::MAX_TOKEN_BYTES), no hidden
     /// characters), and all token bytes together must fit
     /// [`MAX_VOCAB_STORAGE`].
     pub fn from_parts(parts: Parts) -> Result<Self, Error> {
@@ -536,7 +536,7 @@ fn count_chars(text: &str, threads: usize) -> Result<BTreeMap<char, u64>, Error>
 #[cfg(test)]
 mod tests {
     use super::{CharTokenizer, Config, DEFAULT_UNK, Parts};
-    use tok_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer};
+    use maplebpe_core::{Error, HiddenPolicy, Security, SpecialToken, Tokenizer};
 
     fn train(text: &str, vocab: usize, specials: &[&str]) -> CharTokenizer {
         CharTokenizer::train(text, &Config::new(vocab, specials)).unwrap()
@@ -703,7 +703,7 @@ mod tests {
         for bad in [
             "",
             "<\u{200B}unk>",
-            &"u".repeat(tok_core::limits::MAX_TOKEN_BYTES + 1),
+            &"u".repeat(maplebpe_core::limits::MAX_TOKEN_BYTES + 1),
         ] {
             let config = Config {
                 unk: Some(bad),

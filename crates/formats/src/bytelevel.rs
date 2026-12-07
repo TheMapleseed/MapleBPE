@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use tok_core::Error;
+use maplebpe_core::Error;
 
 struct Tables {
     to_char: [char; 256],

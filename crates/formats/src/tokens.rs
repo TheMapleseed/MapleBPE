@@ -1,7 +1,7 @@
 //! Building the id-indexed base token table shared by every importer.
 
-use tok_core::Error;
-use tok_core::limits::MAX_VOCAB_SIZE;
+use maplebpe_core::Error;
+use maplebpe_core::limits::MAX_VOCAB_SIZE;
 
 /// Put `bytes` at slot `id` of `base`, growing it as needed.
 ///

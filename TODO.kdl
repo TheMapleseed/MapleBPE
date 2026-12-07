@@ -3,8 +3,10 @@
 // commit that passes every check is always a working BPE.
 
 todo "single-thread encode speed" {
-    goal "close the gap to Hugging Face tokenizers, single thread (about 2.9x slower today)"
+    goal "close the gap to Hugging Face tokenizers, single thread (about 3.1x slower on Apple Silicon; NOT yet measured on x86_64 bare metal, the target, where the gap and the profile may differ: an emulated x86_64 run showed about 1.9x, which is unreliable but a warning that the numbers do not transfer)"
+    next "run scripts/bench.sh on real x86_64 hardware first, then profile there (perf) before any further attempt; every number below this line was taken on Apple Silicon"
     baseline commit="61538ed" paired-ratio-vs-huggingface="2.91" bench="cl100k, 2.4 MB corpus, 15 iterations"
+    remeasured date="2026-12-06" paired-ratio-vs-huggingface="3.10, 3.11, 3.13, 3.10" runs="4" bench="cl100k, 2.41 MB corpus, 15 iterations" note="about three quarters of single-thread encode time is the merge step; the hidden-character scan runs at 2.4 to 2.9 GB/s"
     rule "every kept change passes fmt, clippy -D warnings, cargo test, and bench parity"
     rule "a change that does not beat the baseline in interleaved A/B runs is reverted"
     rule "the machine's throughput drifts by about 25% within minutes: compare only interleaved runs"
@@ -72,6 +74,44 @@ todo-log-parked "single-thread encode speed, SIMD parked" {
         change "SIMD (NEON/SSE2) scanners removed; the code is kept in git history at 049f922 for later work"
         result "parked until a short-word-safe design (or an A/B that shows a win) exists. Pure Rust scanners are the working baseline again."
         next "retry letters_end only, with a scalar prefix for the first 8 bytes, then A/B against baseline"
+    }
+}
+
+todo-packaging "crates.io packaging, Python and TypeScript bindings" {
+    status "done, not yet published"
+    crates {
+        rename "tok-* packages became maplebpe-* because tok-core and tok-cli are taken on crates.io; new facade crate maplebpe re-exports the rest; the binary is still bpe"
+        metadata "version, edition 2024, rust-version 1.88, license, repository, keywords and categories are inherited from [workspace.package]; path dependencies also carry a version"
+        verified "cargo package --workspace --exclude maplebpe-bindings-core, rustdoc with -D warnings, and cargo audit are clean (the only audit warning left is fxhash, a transitive dependency of the Hugging Face tokenizers crate used by bench/)"
+        publish-order "maplebpe-core, maplebpe-bpe, maplebpe-char, maplebpe-formats, maplebpe, maplebpe-cli"
+    }
+    bindings {
+        shared "bindings/common (maplebpe-bindings-core, publish = false) holds the untrusted-model rule, limits, no-overwrite save and error classification, so the two languages cannot drift"
+        python "bindings/python: PyO3 0.30 and maturin, abi3 wheel for Python 3.9+, GIL released, exceptions defined in Python so the crate can forbid unsafe, mypy --strict clean, 20 tests"
+        typescript "bindings/node: napi-rs 3 and strict TypeScript, no runtime dependencies, ids as Uint32Array, lone surrogates and out-of-range numbers refused before native code, 23 tests"
+        unsafe-policy "common and python use forbid(unsafe_code); node uses deny(unsafe_code) because napi-rs generated glue contains unsafe and forbid cannot be overridden; scripts/check-bindings.sh fails on any hand-written unsafe or allow(unsafe_code) in binding sources"
+        check "scripts/check-bindings.sh"
+    }
+    platform {
+        target "Linux on x86_64 only; no other platform is supported or tested"
+        ci ".github/workflows/ci.yml on ubuntu-24.04: fmt, clippy, tests on stable and 1.88, docs, package, cargo audit, evaluate.sh, bindings on Python 3.9/3.13 and Node 20/22, linux-x64 addon artifact; actions pinned by SHA"
+        verified date="2026-12-06" how="x86_64 Linux container (rust:1.88-bookworm, emulated on Apple Silicon) running the same steps as CI" {
+            result "247 workspace tests pass on 1.88 and on stable; fmt, clippy -D warnings, rustdoc -D warnings, cargo package, evaluate.sh (15 checks), cargo audit --deny warnings on all three lockfiles all pass"
+            result "Python 3.11: 20 tests pass, mypy --strict clean (also clean on 3.9 and 3.13); Node 22 and Node 20: 23 tests pass against a linux-x64 ELF addon"
+            found "node --test <directory> fails on Node 22 and bare node --test runs .ts files on Node 22.18+; fixed by naming the compiled test file"
+            found "newer mypy rejects python_version = 3.9; removed so mypy checks against the running interpreter"
+        }
+        not-measured "benchmark timings on Linux x86_64: the container ran under Rosetta (cpu 'VirtualApple', no avx2 reported), so its timings mean nothing. Emulated ratios seen, for the record only: document 2.04x and 2.13x faster, batch 1.85x and 2.11x faster, one thread 1.83x and 1.91x slower. The README keeps its Apple Silicon figures in a section labelled as reference, not as the target."
+        bench-script "scripts/bench.sh refuses non-Linux, non-x86_64, emulated (VirtualApple, QEMU, Rosetta) and virtualized machines and writes the platform into the results file; its gates and its end-to-end path were tested on macOS (override) and in the emulated container (refusal)"
+        simd-note "the parked SIMD work (049f922) had NEON and SSE2 scanners; the SSE2 half has never run on real hardware. For an x86_64-focused project, re-evaluate it (SSE2 baseline, optionally AVX2 behind runtime detection) only after the bare-metal baseline and profile exist"
+        manylinux "the Python wheel built here is tagged linux_x86_64; PyPI needs a manylinux tag (build with maturin's manylinux compatibility in CI)"
+        not-run "the GitHub Actions workflow itself has not run, because nothing is pushed"
+    }
+    open {
+        item "publish to crates.io, PyPI and npm (nothing is published yet)"
+        item "run the benchmark on a real Linux x86_64 machine and update the README table"
+        item "the npm package needs a prebuilt linux-x64 .node file, which the CI job produces"
+        item "Node calls run on the calling thread; an async API (napi AsyncTask) would keep the event loop free for very large inputs"
     }
 }
 

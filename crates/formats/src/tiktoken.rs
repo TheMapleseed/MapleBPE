@@ -12,10 +12,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use tok_bpe::{Bpe, Merge, Parts, Pretokenizer, Tokenizer};
-use tok_core::error::preview;
-use tok_core::limits::{BYTE_VOCAB, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
-use tok_core::{Error, Security, SpecialToken, parallel};
+use maplebpe_bpe::{Bpe, Merge, Parts, Pretokenizer, Tokenizer};
+use maplebpe_core::error::preview;
+use maplebpe_core::limits::{BYTE_VOCAB, MAX_TOKEN_BYTES, MAX_VOCAB_SIZE};
+use maplebpe_core::{Error, Security, SpecialToken, parallel};
 
 use crate::base64;
 use crate::tokens::place;
@@ -277,9 +277,9 @@ fn recover_split(bytes: &[u8], rank: u32, by_bytes: &HashMap<&[u8], u32>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::{MAX_RECOVERED_TOKEN_BYTES, export, import, recover_split};
+    use maplebpe_bpe::{Bpe, Pretokenizer, Tokenizer};
+    use maplebpe_core::SpecialToken;
     use std::collections::HashMap;
-    use tok_bpe::{Bpe, Pretokenizer, Tokenizer};
-    use tok_core::SpecialToken;
 
     /// A tiny tiktoken-style file: all bytes, then `ab`=256, `abc`=257.
     fn sample() -> String {
@@ -336,8 +336,8 @@ mod tests {
 
     #[test]
     fn export_refuses_models_tiktoken_would_encode_differently() {
-        use tok_bpe::{Merge, Parts};
-        use tok_core::Security;
+        use maplebpe_bpe::{Merge, Parts};
+        use maplebpe_core::Security;
         let base: Vec<Option<Vec<u8>>> = (0..=255u8).map(|b| Some(vec![b])).collect();
         let mut byte_ids = [0u32; 256];
         for (b, slot) in byte_ids.iter_mut().enumerate() {
@@ -425,8 +425,8 @@ mod tests {
 
     #[test]
     fn export_refuses_merges_out_of_rank_order() {
-        use tok_bpe::{Merge, Parts};
-        use tok_core::Security;
+        use maplebpe_bpe::{Merge, Parts};
+        use maplebpe_core::Security;
         let base: Vec<Option<Vec<u8>>> = (0..=255u8).map(|b| Some(vec![b])).collect();
         let mut byte_ids = [0u32; 256];
         for (b, slot) in byte_ids.iter_mut().enumerate() {

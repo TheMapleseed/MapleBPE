@@ -1,14 +1,17 @@
 [package]
-name = "tok-bpe"
+name = "maplebpe-bpe"
 description = "Byte-level BPE with SuperBPE training, parallel training and batch encoding"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "README.md"
 
 [dependencies]
-tok-core.workspace = true
+maplebpe-core.workspace = true
 fancy-regex.workspace = true
 
 [lints]

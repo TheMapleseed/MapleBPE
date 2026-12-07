@@ -37,7 +37,7 @@ cd -- "$ROOT"
 # Build once and read Cargo's whole JSON output into a variable, so no writer
 # can get SIGPIPE. The executable path comes from Cargo, which stays correct
 # when CARGO_TARGET_DIR points somewhere else.
-BUILD_OUTPUT="$(cargo build -q --release -p tok-cli --message-format=json-render-diagnostics)"
+BUILD_OUTPUT="$(cargo build -q --release -p maplebpe-cli --message-format=json-render-diagnostics)"
 BIN="$(printf '%s\n' "$BUILD_OUTPUT" \
     | awk -F'"executable":"' 'NF > 1 && found == "" { split($2, rest, "\""); if (rest[1] ~ /\/bpe$/) found = rest[1] } END { print found }')"
 if [[ -z "$BIN" || ! -x "$BIN" ]]; then

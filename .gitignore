@@ -1,1 +1,23 @@
 target/
+
+# Python binding
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+/bindings/python/python/maplebpe/*.so
+/bindings/python/python/maplebpe/*.pyd
+/bindings/python/*.egg-info/
+
+# Node binding
+node_modules/
+/bindings/node/dist/
+/bindings/node/dist-test/
+/bindings/node/*.node
+/bindings/node/*.tgz
+# Copied in by scripts/prepack.mjs
+/bindings/node/LICENSE
+/bindings/node/NOTICE
+
+# Output of scripts/bench.sh
+bench-results-*.txt

@@ -19,7 +19,7 @@
 use std::sync::OnceLock;
 
 use fancy_regex::Regex;
-use tok_core::Error;
+use maplebpe_core::Error;
 
 pub(crate) const SUBWORD_PATTERN: &str = concat!(
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?",

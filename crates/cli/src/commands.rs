@@ -4,11 +4,11 @@
 use std::io::{BufWriter, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use tok_bpe::{Bpe, Config as BpeConfig, Training};
-use tok_char::{CharTokenizer, Config as CharConfig};
-use tok_core::error::{io_at, preview};
-use tok_core::{Error, Security, Tokenizer};
-use tok_formats::Loaded;
+use maplebpe_bpe::{Bpe, Config as BpeConfig, Training};
+use maplebpe_char::{CharTokenizer, Config as CharConfig};
+use maplebpe_core::error::{io_at, preview};
+use maplebpe_core::{Error, Security, Tokenizer};
+use maplebpe_formats::Loaded;
 
 use crate::args::{
     CharTrainArgs, Command, DecodeArgs, DecodeInput, EncodeArgs, EncodeInput, ExportArgs, Fail,
@@ -71,7 +71,7 @@ async fn train(args: TrainArgs) -> Result<(), Fail> {
     })
     .await?;
 
-    tok_formats::save_bpe_async(&output, &trained.model).await?;
+    maplebpe_formats::save_bpe_async(&output, &trained.model).await?;
     report_bpe(&trained, &output);
     Ok(())
 }
@@ -95,7 +95,7 @@ async fn char_train(args: CharTrainArgs) -> Result<(), Fail> {
     let model = blocking(move || {
         let special_refs: Vec<&str> = specials.iter().map(String::as_str).collect();
         let unk_str = match &unk {
-            Unk::Default => Some(tok_char::DEFAULT_UNK),
+            Unk::Default => Some(maplebpe_char::DEFAULT_UNK),
             Unk::Text(value) => Some(value.as_str()),
             Unk::Off => None,
         };
@@ -111,7 +111,7 @@ async fn char_train(args: CharTrainArgs) -> Result<(), Fail> {
     })
     .await?;
 
-    tok_formats::save_char_async(&output, &model).await?;
+    maplebpe_formats::save_char_async(&output, &model).await?;
     status(&format!(
         "vocab size {}\nspecials {}\nunknown token {}\nwrote {}",
         model.vocab_size(),
@@ -339,7 +339,7 @@ fn write_escaped(text: &str, out: &mut impl Write) -> std::io::Result<usize> {
 }
 
 fn needs_escape(ch: char) -> bool {
-    (ch.is_control() && ch != '\n' && ch != '\t') || tok_core::hidden::is_hidden(ch)
+    (ch.is_control() && ch != '\n' && ch != '\t') || maplebpe_core::hidden::is_hidden(ch)
 }
 
 async fn vocab(args: VocabArgs) -> Result<(), Fail> {
@@ -413,22 +413,23 @@ async fn import(args: ImportArgs) -> Result<(), Fail> {
         output,
     } = args;
     check_output(&output, std::slice::from_ref(&input), force).await?;
-    let text = tok_formats::read_model_file_async(&input).await?;
+    let text = maplebpe_formats::read_model_file_async(&input).await?;
 
     let model = match format {
-        ImportFormat::Hf => blocking(move || tok_formats::hf::import(&text)).await?,
+        ImportFormat::Hf => blocking(move || maplebpe_formats::hf::import(&text)).await?,
         ImportFormat::Tiktoken {
             pretokenizer,
             specials,
         } => {
-            let specials: Vec<tok_core::SpecialToken> = specials
+            let specials: Vec<maplebpe_core::SpecialToken> = specials
                 .into_iter()
-                .map(|(content, id)| tok_core::SpecialToken { id, content })
+                .map(|(content, id)| maplebpe_core::SpecialToken { id, content })
                 .collect();
-            blocking(move || tok_formats::tiktoken::import(&text, pretokenizer, specials)).await?
+            blocking(move || maplebpe_formats::tiktoken::import(&text, pretokenizer, specials))
+                .await?
         }
     };
-    tok_formats::save_bpe_async(&output, &model).await?;
+    maplebpe_formats::save_bpe_async(&output, &model).await?;
     report_bpe_model(&model, &output);
     Ok(())
 }
@@ -451,8 +452,8 @@ async fn export(args: ExportArgs) -> Result<(), Fail> {
     let special_count = model.special_tokens().len();
 
     let text = blocking(move || match format {
-        Format::Hf => tok_formats::hf::export(&model),
-        Format::Tiktoken => tok_formats::tiktoken::export(&model),
+        Format::Hf => maplebpe_formats::hf::export(&model),
+        Format::Tiktoken => maplebpe_formats::tiktoken::export(&model),
     })
     .await?;
 
@@ -461,7 +462,7 @@ async fn export(args: ExportArgs) -> Result<(), Fail> {
             "note: tiktoken files hold no pretokenizer or specials; record `{pretokenizer_name}` and {special_count} special token(s) separately"
         ));
     }
-    tok_formats::atomic_write_async(&output, &text).await?;
+    maplebpe_formats::atomic_write_async(&output, &text).await?;
     status(&format!("wrote {}", output.display()));
     Ok(())
 }
@@ -548,7 +549,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 async fn load_model(path: &Path) -> Result<Loaded, Fail> {
-    Ok(tok_formats::load_async(path).await?)
+    Ok(maplebpe_formats::load_async(path).await?)
 }
 
 /// Run CPU work on Tokio's blocking pool, reporting a panic or cancellation
@@ -600,7 +601,10 @@ fn report_bpe_model(model: &Bpe, output: &Path) {
     ));
 }
 
-fn write_specials(out: &mut impl Write, specials: &[tok_core::SpecialToken]) -> Result<(), Fail> {
+fn write_specials(
+    out: &mut impl Write,
+    specials: &[maplebpe_core::SpecialToken],
+) -> Result<(), Fail> {
     writeln!(out, "\n# specials")?;
     for special in specials {
         writeln!(
@@ -620,7 +624,7 @@ async fn read_corpus(files: &[PathBuf], max: u64) -> Result<String, Fail> {
     if files.is_empty() {
         return read_stdin_text(max).await;
     }
-    let mut parts = tok_formats::read_files_concurrently(files, max, max).await?;
+    let mut parts = maplebpe_formats::read_files_concurrently(files, max, max).await?;
     if parts.len() == 1 {
         return Ok(parts.swap_remove(0));
     }
@@ -640,11 +644,11 @@ async fn read_corpus(files: &[PathBuf], max: u64) -> Result<String, Fail> {
 }
 
 async fn read_text(path: &Path, max: u64) -> Result<String, Fail> {
-    Ok(tok_formats::read_limited_async(path, max).await?)
+    Ok(maplebpe_formats::read_limited_async(path, max).await?)
 }
 
 async fn read_stdin_text(max: u64) -> Result<String, Fail> {
-    Ok(tok_formats::read_stdin_limited_async(max).await?)
+    Ok(maplebpe_formats::read_stdin_limited_async(max).await?)
 }
 
 fn check_length(len: usize, max: u64, what: &str) -> Result<(), Fail> {
@@ -748,7 +752,7 @@ fn display_plain(text: &str) -> String {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
-            other if other.is_control() || tok_core::hidden::is_hidden(other) => {
+            other if other.is_control() || maplebpe_core::hidden::is_hidden(other) => {
                 out.push_str(&format!("\\u{{{:x}}}", u32::from(other)));
             }
             other => out.push(other),
@@ -811,7 +815,7 @@ mod tests {
 
     #[test]
     fn output_paths_are_checked_before_work() {
-        let dir = std::env::temp_dir().join(format!("tok-cli-output-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("maplebpe-cli-output-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let input = dir.join("input.txt");
         std::fs::write(&input, "x").unwrap();

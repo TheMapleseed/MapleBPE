@@ -14,9 +14,9 @@
 
 use std::path::Path;
 
-use tok_bpe::Bpe;
-use tok_char::CharTokenizer;
-use tok_core::Error;
+use maplebpe_bpe::Bpe;
+use maplebpe_char::CharTokenizer;
+use maplebpe_core::Error;
 
 mod base64;
 mod bytelevel;
@@ -54,6 +54,14 @@ pub fn load(path: impl AsRef<Path>) -> Result<Loaded, Error> {
     model_kdl::load(&text)
 }
 
+/// Read a model of either kind from KDL text already in memory.
+///
+/// The text is validated exactly as [`load`] validates a file; only the size
+/// limit on reading differs, because the caller already holds the text.
+pub fn load_str(text: &str) -> Result<Loaded, Error> {
+    model_kdl::load(text)
+}
+
 /// Write a BPE model to `path` as KDL.
 pub fn save_bpe(path: impl AsRef<Path>, model: &Bpe) -> Result<(), Error> {
     atomic_write(path.as_ref(), &bpe_to_kdl(model))
@@ -67,12 +75,12 @@ pub fn save_char(path: impl AsRef<Path>, model: &CharTokenizer) -> Result<(), Er
 #[cfg(test)]
 mod tests {
     use super::{Loaded, load, save_bpe, save_char};
+    use maplebpe_bpe::{Bpe, Tokenizer};
     use std::path::PathBuf;
-    use tok_bpe::{Bpe, Tokenizer};
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir()
-            .join(format!("tok-formats-lib-{}", std::process::id()))
+            .join(format!("maplebpe-formats-lib-{}", std::process::id()))
             .join(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -92,14 +100,40 @@ mod tests {
         assert_eq!(loaded.encode("red").unwrap(), model.encode("red").unwrap());
 
         let char_path = dir.join("char.kdl");
-        let char_model =
-            tok_char::CharTokenizer::train("hello world", &tok_char::Config::new(40, &[])).unwrap();
+        let char_model = maplebpe_char::CharTokenizer::train(
+            "hello world",
+            &maplebpe_char::Config::new(40, &[]),
+        )
+        .unwrap();
         save_char(&char_path, &char_model).unwrap();
         let Loaded::Char(loaded_char) = load(&char_path).unwrap() else {
             panic!("expected a char model");
         };
         assert_eq!(loaded_char, char_model);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_str_reads_both_kinds_and_refuses_garbage() {
+        let bpe = Bpe::train("red red red blue", 300, &["<e>"]).unwrap();
+        let Loaded::Bpe(loaded) = super::load_str(&super::bpe_to_kdl(&bpe)).unwrap() else {
+            panic!("expected a BPE model");
+        };
+        assert_eq!(*loaded, bpe);
+
+        let chars = maplebpe_char::CharTokenizer::train(
+            "hello world",
+            &maplebpe_char::Config::new(40, &[]),
+        )
+        .unwrap();
+        let Loaded::Char(loaded_chars) = super::load_str(&super::char_to_kdl(&chars)).unwrap()
+        else {
+            panic!("expected a char model");
+        };
+        assert_eq!(loaded_chars, chars);
+
+        assert!(super::load_str("").is_err());
+        assert!(super::load_str("not a model at all").is_err());
     }
 
     #[test]

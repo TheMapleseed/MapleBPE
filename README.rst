@@ -2,35 +2,197 @@
 MapleBPE
 ========
 
-A tokenizer written from scratch in Rust, with no unsafe code and a strong
-opinion about what text it is willing to read.
+A tokenizer written from scratch in Rust, with a strong opinion about what text
+it is willing to read. Use it from **Rust**, **Python**, **TypeScript**, or the
+command line.
 
-MapleBPE trains and runs byte-level BPE (including
+It trains and runs byte-level BPE (including
 `SuperBPE <https://arxiv.org/abs/2503.13423>`_ training) and a simple
-character-level tokenizer. It can read and write Hugging Face ``tokenizer.json``
+character-level tokenizer. It reads and writes Hugging Face ``tokenizer.json``
 files and OpenAI tiktoken vocabularies, so you can bring a model in, check it,
 and send it back out.
+
+Benchmarks
+==========
+
+MapleBPE targets **Linux on x86_64**. That is the platform CI runs on, and the
+one its benchmark numbers are meant to describe.
+
+**No bare-metal x86_64 measurements have been recorded yet.** This section will
+lead with them once ``scripts/bench.sh`` has run on real hardware; see
+`Reproduce it`_. Until then, no speed figure on this page is a claim about the
+target platform. The only figures that exist are the Apple Silicon reference
+runs below, and the platform changes the picture more than you might expect:
+the same x86_64 binary run under emulation on that Mac showed a single-thread
+gap of about 1.9x instead of 3.1x. Do not assume the ratios carry over.
+
+**Method.** Every run compares MapleBPE with Hugging Face ``tokenizers`` and
+tiktoken-rs on the ``cl100k_base`` vocabulary (100,256 tokens) and a 2.41 MB
+corpus of 71,805 lines. Before any timing, every library must produce exactly
+the same token ids as the others. A mismatch stops the run before it prints a
+number. Speed on a shared or laptop machine drifts by as much as 2x within a
+session, so the benchmark alternates two libraries in the same process, 15
+times, and reports the median time ratio of the pairs. A ratio below 1.0 means
+MapleBPE is faster. Leave ``TOKENIZERS_PARALLELISM`` unset when you time batch
+encoding.
+
+Two caveats apply on any machine:
+
+- **MapleBPE does extra work.** It checks every input for hidden characters.
+  Hugging Face and tiktoken-rs do not, so the comparison favours them slightly.
+- **The large-input wins need several cores.** Pinned to one thread, MapleBPE
+  was slower than Hugging Face on every machine measured so far. Closing that
+  gap is open work; see `TODO.kdl <TODO.kdl>`_.
+
+Reference: Apple Silicon (not the target platform)
+--------------------------------------------------
+
+Measured on a 10-core Apple Silicon Mac (Rust 1.100.1, release build). These are
+kept as a record and a sanity check, not as the project's performance.
+
+- **Many cores: MapleBPE was faster.** About 2x faster than Hugging Face on one
+  large document, 2.2x to 2.3x on a batch of lines, and 12x to 15x faster than
+  tiktoken-rs.
+- **One core: MapleBPE was slower.** About 3.1x slower than Hugging Face.
+
+Each row is the median time ratio of 15 interleaved pairs, repeated in four
+separate runs.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 15 15 15 15
+
+   * - Comparison
+     - Run 1
+     - Run 2
+     - Run 3
+     - Run 4
+   * - One large document, all cores, vs Hugging Face
+     - 1.90x faster
+     - 1.96x faster
+     - 2.08x faster
+     - 1.99x faster
+   * - Batch of lines, 10 threads, vs Hugging Face
+     - 2.18x faster
+     - 2.27x faster
+     - 2.28x faster
+     - 2.28x faster
+   * - Batch of lines, 10 threads, vs tiktoken-rs
+     - 13.4x faster
+     - 13.0x faster
+     - 15.0x faster
+     - 11.7x faster
+   * - Single thread, vs Hugging Face
+     - 3.10x slower
+     - 3.11x slower
+     - 3.13x slower
+     - 3.10x slower
+
+Throughput from the middle run, so you can see the absolute scale (megabytes per
+second; higher is better):
+
+.. list-table::
+   :header-rows: 1
+
+   * - Implementation
+     - 1 thread
+     - 10 threads, batch
+     - 10 threads, one document
+   * - MapleBPE
+     - 243
+     - 649
+     - 1,250
+   * - Hugging Face ``tokenizers``
+     - 419
+     - 208
+     - (one thread)
+   * - tiktoken-rs
+     - 32
+     - 36
+     - (one thread)
+   * - naive minbpe (reference)
+     - 19
+     - n/a
+     - n/a
+
+Notes on these runs:
+
+- Run 4 was taken while the machine was visibly busier (MapleBPE's one-thread
+  rate fell from about 243 to 165 MB/s) and the ratios barely moved. That is why
+  the benchmark reports ratios.
+- Hugging Face's batch mode was slower than its single thread on this corpus
+  with its own threading turned on. That is how the library behaved, not a
+  mistake in the harness.
+- About three quarters of single-thread encode time is the merge step. The
+  hidden-character scan runs at roughly 2.4 to 2.9 GB/s and is not the
+  bottleneck.
+
+Reproduce it
+------------
+
+On Linux x86_64 bare metal, one command does everything below and records the
+machine it ran on:
+
+.. code-block:: sh
+
+   scripts/bench.sh corpus.txt          # any UTF-8 text file; 15 pairs, 3 runs
+
+It downloads the vocabulary and checks its SHA-256, builds the model and the
+benchmark, and writes a results file. It refuses to run on a virtual machine, an
+emulated or translated CPU (such as Rosetta), or any other platform, because
+timings from those say nothing about the real hardware. The steps by hand:
+
+.. code-block:: sh
+
+   # 1. Get the tiktoken vocabulary
+   curl -LO https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken
+
+   # 2. Convert it to a .kdl model
+   cargo run -q --release -p maplebpe-cli -- import --format tiktoken --pretokenizer cl100k \
+       --input cl100k_base.tiktoken --output cl100k.kdl
+
+   # 3. Run the benchmark on any UTF-8 text file (leave TOKENIZERS_PARALLELISM unset)
+   cd bench
+   cargo run --release -- ../cl100k.kdl ../cl100k_base.tiktoken corpus.txt 15
+
+The benchmark lives outside the main workspace and has its own lock file. The
+absolute numbers depend on your corpus and machine; the ratios are what carry
+over.
 
 Why you might want it
 =====================
 
-- **It is fast on many cores.** On a 10-core Apple Silicon Mac it encodes a
-  large document about 2x faster than Hugging Face ``tokenizers``, and a batch
-  of lines about 2.4x to 2.7x faster. It also does more work per call, because
-  it checks every input for hidden characters. The `Benchmarks`_ section has the
-  numbers and caveats, including the one place where it is slower.
+- **It is built for many cores.** Large inputs are spread across every core, and
+  the output is the same for any thread count. See `Benchmarks`_ for what has and
+  has not been measured on x86_64.
 - **It does not read invisible text.** Zero-width characters, Unicode tag
   characters, bidirectional controls and similar tricks are rejected by default,
   in training data and in anything you encode. A tokenizer that keeps those
   characters lets a model read text that a human reviewer cannot see. See
   `Hidden characters`_.
-- **Safe Rust all the way down.** Every crate uses ``#![forbid(unsafe_code)]``.
+- **No hand-written unsafe code.** Every Rust crate uses
+  ``#![forbid(unsafe_code)]``, except the Node addon, which uses
+  ``#![deny(unsafe_code)]`` because the glue generated by napi-rs contains
+  ``unsafe``. See `Using it from TypeScript`_.
 - **Hostile files are expected.** Model files are size-capped and validated.
   Input is read under size limits. A model file cannot quietly turn the security
   checks off.
 - **Same answer every time.** Output is identical for every thread count.
 - **Models are KDL.** The native model format is `KDL <https://kdl.dev>`_, which
   is easy to read and diff.
+- **Strict wrappers.** The Python and TypeScript packages are fully typed
+  (``mypy --strict`` and TypeScript ``strict``), share one implementation of the
+  security rules, and raise the same typed errors with the same codes.
+
+Supported platform
+==================
+
+**Linux on x86_64.** It is the only platform CI builds and tests on, the only one
+the Node addon is built for (``maplebpe.linux-x64.node``), and the one the
+benchmarks are for. The Rust code has no architecture-specific paths, so it will
+likely build elsewhere, but nothing else is tested or supported, and the Node
+package declares ``os: linux`` and ``cpu: x64`` so npm refuses it on other
+systems.
 
 Try it
 ======
@@ -41,7 +203,7 @@ You need Rust 1.88 or newer. The project uses edition 2024.
 
    git clone https://github.com/TheMapleseed/MapleBPE
    cd MapleBPE
-   cargo build --release -p tok-cli      # the binary is ./target/release/bpe
+   cargo build --release -p maplebpe-cli      # the binary is ./target/release/bpe
 
 Use one of the shipped models, trained on the Rust standard library:
 
@@ -63,31 +225,115 @@ Or train your own on any UTF-8 text:
 Using it from Rust
 ==================
 
-The crates are not published to crates.io (``publish = false``), so depend on
-them by path or by git:
+The workspace is set up to publish as crates.io packages, and ``cargo package``
+verifies every one. Until a release is published, depend on it by git:
 
 .. code-block:: toml
 
    [dependencies]
-   tok-bpe = { git = "https://github.com/TheMapleseed/MapleBPE" }
+   maplebpe = { git = "https://github.com/TheMapleseed/MapleBPE" }
+
+Once published, ``cargo add maplebpe`` and ``cargo install maplebpe-cli`` are the
+equivalents.
 
 .. code-block:: rust
 
-   use tok_bpe::{Bpe, Tokenizer};
+   use maplebpe::{Bpe, Tokenizer};
 
    let model = Bpe::train("ab ab ab", 260, &[]).unwrap();
    let ids = model.encode("ab").unwrap();
    assert_eq!(model.decode_to_string(&ids).unwrap(), "ab");
 
-To reuse one output buffer across calls, use ``Bpe::encode_into``. To save or
-load a model file, use ``tok_formats::save_bpe`` and ``tok_formats::load``.
+``maplebpe`` is a facade that re-exports the pieces: ``maplebpe::bpe``,
+``maplebpe::char``, ``maplebpe::core``, and (with the default ``formats``
+feature) ``maplebpe::formats``. To reuse one output buffer across calls, use
+``Bpe::encode_into``. To save or load a model file, use
+``maplebpe::formats::save_bpe`` and ``maplebpe::formats::load``.
 
 Encoding spreads large inputs across every core by default. If you need to cap
 it, ``Bpe::encode_parallel_into(text, threads, &mut out)`` takes a thread count,
 and ``0`` means all cores.
 
-What it can do
-==============
+Using it from Python
+====================
+
+.. code-block:: sh
+
+   pip install maturin
+   cd bindings/python
+   maturin develop --release     # builds the extension into the active virtualenv
+
+One ``abi3`` wheel per platform works on Python 3.9 and later
+(``maturin build --release`` makes it). The package ships ``py.typed`` and passes
+``mypy --strict``.
+
+.. code-block:: python
+
+   from maplebpe import Tokenizer, HiddenCharacterError
+
+   tokenizer = Tokenizer.train(open("corpus.txt", encoding="utf-8").read(), 32_000)
+   ids = tokenizer.encode("hello world")
+   assert tokenizer.decode_str(ids) == "hello world"
+
+   tokenizer.save("model.kdl")
+   tokenizer = Tokenizer.load("model.kdl")
+
+   try:
+       tokenizer.encode("looks\u200bfine")      # a zero-width space
+   except HiddenCharacterError as error:
+       print(error.code, error.codepoint, error.byte_offset)
+
+The GIL is released while native code runs, so encoding scales across Python
+threads. See `bindings/python/README.md <bindings/python/README.md>`_ for the
+full API.
+
+Using it from TypeScript
+========================
+
+.. code-block:: sh
+
+   cd bindings/node
+   npm install
+   npm run build     # compiles the native addon, then the TypeScript
+   npm test
+
+Node 20 or newer. The package has no runtime dependencies and ships its own type
+declarations. It is built with ``strict``, ``noUncheckedIndexedAccess`` and
+``exactOptionalPropertyTypes``.
+
+.. code-block:: ts
+
+   import { Tokenizer, HiddenCharacterError } from "maplebpe";
+   import { readFileSync } from "node:fs";
+
+   const tokenizer = Tokenizer.train(readFileSync("corpus.txt", "utf8"), 32_000);
+   const ids = tokenizer.encode("hello world");      // Uint32Array
+   tokenizer.decodeString(ids);                       // "hello world"
+
+   try {
+     tokenizer.encode("looks\u200bfine");
+   } catch (error) {
+     if (error instanceof HiddenCharacterError) {
+       console.log(error.code, error.codepoint, error.byteOffset);
+     }
+   }
+
+The TypeScript layer checks every argument before it reaches native code, so an
+id of ``2**32`` is refused instead of wrapping around to ``0``, and text with a
+lone surrogate is refused instead of being silently rewritten. Calls run on the
+calling thread; use ``encodeBatch`` or a worker thread for very large inputs. See
+`bindings/node/README.md <bindings/node/README.md>`_ for the full API.
+
+Both bindings are thin layers over one shared Rust crate
+(``bindings/common``). It decides what is allowed (untrusted models, limits, no
+accidental overwrite, error classification) so the two languages cannot drift
+apart. Every error has a stable code: ``HIDDEN_CHARACTER``,
+``COMBINING_MARK_RUN``, ``UNKNOWN_TOKEN``, ``INVALID_UTF8``, ``INVALID_MODEL``,
+``UNTRUSTED_MODEL``, ``INVALID_ARGUMENT``, ``LIMIT_EXCEEDED``, ``IO``,
+``UNSUPPORTED``, and ``INTERNAL``.
+
+What the command line can do
+============================
 
 .. list-table::
    :header-rows: 1
@@ -196,8 +442,10 @@ hostile:
   in user input is not turned into a control token unless you ask for that.
 - **Untrusted models cannot weaken the checks.** ``bpe encode`` refuses a model
   file that allows or strips hidden characters, or that parses special tokens,
-  unless you pass ``--trust-model-security``. Libraries can set their own policy
-  with ``Bpe::with_security``.
+  unless you pass ``--trust-model-security``. The Python and TypeScript packages
+  do the same unless you pass ``trust_model_security=True`` or
+  ``trustModelSecurity: true``. Rust libraries can set their own policy with
+  ``Bpe::with_security``.
 - **Input is bounded.** Encode and decode read up to 1 GiB, and training reads up
   to 8 GiB. Raise the limit with ``--max-input-bytes`` (for example ``3M``).
   Decoding streams its output, so its memory does not grow with the result.
@@ -207,8 +455,9 @@ hostile:
   to turn the escaping off.
 - **Writes are careful.** ``--output`` is checked before any work starts. It must
   be a file in an existing directory and cannot be one of the command's inputs.
-  An existing file is refused unless you pass ``--force``. Files are written
-  atomically, and new files are owner-only (mode 0600 on Unix).
+  An existing file is refused unless you pass ``--force`` (``overwrite`` in the
+  bindings). Files are written atomically, and new files are owner-only (mode
+  0600 on Unix).
 - **Error messages are safe to print.** Command-line arguments that are echoed
   back in an error have control and hidden characters escaped.
 
@@ -233,103 +482,65 @@ They are licensed GPL-3.0-or-later, and the training data is credited in
 `NOTICE <NOTICE>`_. To rebuild them, install the ``rust-src`` component
 (``rustup component add rust-src``) and run ``scripts/train-rust-std.sh``.
 
-Benchmarks
-==========
-
-All numbers below come from this machine: a 10-core Apple Silicon Mac with Rust
-1.100.1 and a release build. They compare against the ``cl100k_base`` vocabulary
-(100,256 tokens) on a 2.41 MB corpus of 71,805 lines. Before any timing, every
-library has to produce exactly the same token ids as the others, and a mismatch
-stops the run before it prints a single number.
-
-**How it is measured.** Speed on a laptop drifts a lot, by as much as 2x within
-one session, so separate runs cannot be compared. The benchmark instead
-alternates the two libraries in the same process 15 times and reports the median
-ratio of each pair. Each library runs with its own threading turned on, so leave
-``TOKENIZERS_PARALLELISM`` unset when you time batch encoding.
-
-**One large document**, using ``encode_into`` with a reused buffer (MapleBPE
-spreads the work across all 10 cores by default, Hugging Face runs on one):
-
-.. list-table::
-   :header-rows: 1
-
-   * - Corpus
-     - Time ratio (MapleBPE / Hugging Face)
-     - Result
-   * - 2.41 MB document
-     - 0.49
-     - MapleBPE **2.04x faster**
-   * - 24.1 MB document
-     - 0.42
-     - MapleBPE **2.39x faster**
-
-**A batch of lines on 10 threads:**
-
-.. list-table::
-   :header-rows: 1
-
-   * - Comparison
-     - Time ratio (2.41 MB / 24.1 MB)
-     - Result
-   * - MapleBPE vs Hugging Face ``tokenizers``
-     - 0.41 / 0.38
-     - MapleBPE **2.44x to 2.65x faster**
-   * - MapleBPE vs tiktoken-rs
-     - 0.06 / 0.05
-     - MapleBPE **15.9x to 19.3x faster**
-
-**Pinned to a single thread, MapleBPE is slower.** With
-``encode_parallel_into(..., 1, ...)`` against Hugging Face, the time ratio is
-about 3.1, so Hugging Face is roughly 3x faster on one core. Closing that gap is
-open work, and `TODO.kdl <TODO.kdl>`_ records every attempt, including the ones
-that did not pay off.
-
-Two fair caveats. Hugging Face and tiktoken-rs are not checking for hidden
-characters in these runs and MapleBPE is, so MapleBPE is doing extra work. And
-the large-input wins depend on having several cores to spread across.
-
-Reproduce it
-------------
-
-.. code-block:: sh
-
-   # 1. Get the tiktoken vocabulary
-   curl -LO https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken
-
-   # 2. Convert it to a .kdl model
-   cargo run -q --release -p tok-cli -- import --format tiktoken --pretokenizer cl100k \
-       --input cl100k_base.tiktoken --output cl100k.kdl
-
-   # 3. Run the benchmark on any UTF-8 text file (leave TOKENIZERS_PARALLELISM unset)
-   cd bench
-   cargo run --release -- ../cl100k.kdl ../cl100k_base.tiktoken corpus.txt 15
-
-The benchmark lives outside the main workspace and has its own lock file.
-
 How the project is laid out
 ===========================
 
 .. list-table::
    :header-rows: 1
 
-   * - Crate
+   * - Package
      - Purpose
-   * - ``tok-core``
+   * - ``maplebpe``
+     - The crate to depend on: re-exports everything below
+   * - ``maplebpe-core``
      - Shared traits, the hidden-character policy, special tokens, parallel helpers
-   * - ``tok-bpe``
+   * - ``maplebpe-bpe``
      - Byte-level BPE: training, the merge engine, pretokenizers
-   * - ``tok-char``
+   * - ``maplebpe-char``
      - The character-level tokenizer
-   * - ``tok-formats``
+   * - ``maplebpe-formats``
      - KDL, Hugging Face and tiktoken formats, and async file I/O
-   * - ``tok-cli``
+   * - ``maplebpe-cli``
      - The ``bpe`` command-line tool
+   * - ``bindings/common``
+     - The security and error logic shared by both bindings (not published)
+   * - ``bindings/python``
+     - The ``maplebpe`` Python package (PyO3 and maturin)
+   * - ``bindings/node``
+     - The ``maplebpe`` npm package (napi-rs and TypeScript)
    * - ``bench/``
      - The benchmark against other tokenizers (outside the workspace)
 
+The two bindings and ``bench/`` build on their own, outside the main workspace,
+so ``cargo build --workspace`` never needs a Python or Node toolchain.
+
+Publishing the crates
+---------------------
+
+Publish in dependency order, waiting for each to appear on the index:
+
+.. code-block:: sh
+
+   cargo publish -p maplebpe-core
+   cargo publish -p maplebpe-bpe
+   cargo publish -p maplebpe-char
+   cargo publish -p maplebpe-formats
+   cargo publish -p maplebpe
+   cargo publish -p maplebpe-cli
+
+Run ``cargo package --workspace --exclude maplebpe-bindings-core`` first. (The
+shared binding crate is never published, so it is left out.) It builds every
+crate from its packaged files, exactly as crates.io will. Each crate has its own
+``README.md``, because crates.io renders only Markdown.
+
 Contributing and checks
 =======================
+
+``.github/workflows/ci.yml`` runs all of this on Ubuntu 24.04 (x86_64): formatting,
+clippy with warnings denied, the tests on stable and on the minimum Rust version
+(1.88), docs, packaging, the dependency audit, ``scripts/evaluate.sh``, and both
+bindings (Python 3.9 and 3.13, Node 20 and 22). It also builds the
+``linux-x64`` Node addon. Every action is pinned to a commit SHA.
 
 Before sending a change, run:
 
@@ -338,7 +549,9 @@ Before sending a change, run:
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
+   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
    scripts/evaluate.sh <train-corpus> <held-out-corpus> [vocab-size]
+   scripts/check-bindings.sh
 
 ``scripts/evaluate.sh`` is the end-to-end check. It trains a model and then
 verifies:
@@ -350,6 +563,13 @@ verifies:
 - each hidden-character class is rejected, and space folding works when asked;
 - damaged model files are refused with exit code 1;
 - the character model.
+
+``scripts/check-bindings.sh`` builds and tests both wrappers. It checks that the
+versions agree, that the binding sources contain no hand-written ``unsafe``, and
+that each package passes rustfmt, clippy with warnings denied, its test suite,
+and strict type checking (``mypy --strict`` and ``tsc``). It refuses to run
+anywhere but Linux x86_64; ``ALLOW_ANY_PLATFORM=1`` overrides that for local
+development on another machine, and its results do not count as support.
 
 Speed changes are judged by interleaved A/B runs, never by comparing separate
 runs. A change that does not clearly win is reverted and written down in

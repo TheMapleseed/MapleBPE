@@ -4,9 +4,9 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use tok_bpe::{Pretokenizer, Transition};
-use tok_core::limits::{DEFAULT_MAX_CORPUS_BYTES, DEFAULT_MAX_INPUT_BYTES, MAX_THREADS};
-use tok_core::{Error, HiddenPolicy};
+use maplebpe_bpe::{Pretokenizer, Transition};
+use maplebpe_core::limits::{DEFAULT_MAX_CORPUS_BYTES, DEFAULT_MAX_INPUT_BYTES, MAX_THREADS};
+use maplebpe_core::{Error, HiddenPolicy};
 
 /// Full usage text, printed by `bpe help`.
 pub const USAGE: &str = "\
@@ -833,7 +833,7 @@ fn non_empty_all(scanned: &Scanned, name: &str) -> Result<Vec<String>, Fail> {
 /// `text` with control and hidden characters escaped, cut to a short preview,
 /// so an argument echoed in an error cannot drive the terminal.
 fn printable(text: &str) -> String {
-    let escaped = tok_core::error::preview(text);
+    let escaped = maplebpe_core::error::preview(text);
     escaped
         .strip_prefix('"')
         .and_then(|rest| rest.rsplit_once('"'))

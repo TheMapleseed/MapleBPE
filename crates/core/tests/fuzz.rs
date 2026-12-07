@@ -4,8 +4,8 @@
 //! reproduces exactly. Each case is printed on failure through the assertion
 //! message.
 
-use tok_core::hidden::{self, HiddenPolicy, MAX_COMBINING_MARKS, is_hidden};
-use tok_core::{Security, spaces};
+use maplebpe_core::hidden::{self, HiddenPolicy, MAX_COMBINING_MARKS, is_hidden};
+use maplebpe_core::{Security, spaces};
 
 const CASES: u64 = 2_000;
 

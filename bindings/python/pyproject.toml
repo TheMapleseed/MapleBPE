@@ -1,0 +1,44 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "maplebpe"
+description = "A strict, fast tokenizer: byte-level BPE with SuperBPE training, a character-level tokenizer, and hidden-Unicode rejection by default"
+readme = "README.md"
+requires-python = ">=3.9"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE", "NOTICE"]
+keywords = ["tokenizer", "bpe", "superbpe", "nlp", "unicode"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: Text Processing :: Linguistic",
+    "Typing :: Typed",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/TheMapleseed/MapleBPE"
+Issues = "https://github.com/TheMapleseed/MapleBPE/issues"
+
+[tool.maturin]
+python-source = "python"
+module-name = "maplebpe._native"
+# One wheel per platform covers every Python from 3.9 on.
+# (abi3 is selected by the pyo3 feature in Cargo.toml.)
+strip = true
+
+[tool.mypy]
+strict = true
+warn_unreachable = true
+files = ["python", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+filterwarnings = ["error"]

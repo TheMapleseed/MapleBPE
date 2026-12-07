@@ -14,10 +14,10 @@
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
-use tok_bpe::{Bpe, Merge, Parts, Pretokenizer, Tokenizer};
-use tok_core::error::preview;
-use tok_core::limits::{BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_VOCAB_SIZE};
-use tok_core::{Error, Security, SpecialToken, spaces};
+use maplebpe_bpe::{Bpe, Merge, Parts, Pretokenizer, Tokenizer};
+use maplebpe_core::error::preview;
+use maplebpe_core::limits::{BYTE_VOCAB, MAX_SPECIAL_TOKENS, MAX_VOCAB_SIZE};
+use maplebpe_core::{Error, Security, SpecialToken, spaces};
 
 use crate::bytelevel;
 use crate::tokens::place;
@@ -569,7 +569,7 @@ fn lookup(ids: &HashMap<&str, u32>, text: &str) -> Result<u32, Error> {
 #[cfg(test)]
 mod tests {
     use super::{export, import};
-    use tok_bpe::{Bpe, Pretokenizer, Tokenizer};
+    use maplebpe_bpe::{Bpe, Pretokenizer, Tokenizer};
 
     fn sample_json() -> String {
         // Vocabulary: all 256 byte tokens (ids 0..255 in byte-level order),
@@ -614,12 +614,12 @@ mod tests {
 
     #[test]
     fn fold_pattern_matches_exactly_the_space_lookalikes() {
-        static FOLD: tok_core::unicode::CharClass =
-            tok_core::unicode::CharClass::new(super::FOLD_PATTERN);
+        static FOLD: maplebpe_core::unicode::CharClass =
+            maplebpe_core::unicode::CharClass::new(super::FOLD_PATTERN);
         for ch in (0u32..=0x10FFFF).filter_map(char::from_u32) {
             assert_eq!(
                 FOLD.contains(ch),
-                tok_core::spaces::is_space_lookalike(ch),
+                maplebpe_core::spaces::is_space_lookalike(ch),
                 "{ch:?}"
             );
         }
@@ -627,9 +627,9 @@ mod tests {
 
     #[test]
     fn space_folding_round_trips_through_the_normalizer() {
-        let folding = tok_core::Security {
+        let folding = maplebpe_core::Security {
             fold_spaces: true,
-            ..tok_core::Security::default()
+            ..maplebpe_core::Security::default()
         };
         let original = import(&sample_json()).unwrap().with_security(folding);
         let text = export(&original).unwrap();
@@ -653,9 +653,9 @@ mod tests {
 
     #[test]
     fn normalized_added_tokens_with_spaces_are_refused_under_folding() {
-        let folding = tok_core::Security {
+        let folding = maplebpe_core::Security {
             fold_spaces: true,
-            ..tok_core::Security::default()
+            ..maplebpe_core::Security::default()
         };
         let text = export(&import(&sample_json()).unwrap().with_security(folding)).unwrap();
         let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();

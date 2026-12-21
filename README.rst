@@ -2,6 +2,10 @@
 MapleBPE
 ========
 
+.. image:: MapleBPE.jpeg
+   :alt: MapleBPE encoder tokenizer: input text split into bytes, merged by BPE, looked up in the vocabulary, and emitted as token ids
+   :width: 100%
+
 A tokenizer written from scratch in Rust, built to **chew through documents
 fast**. Give it one large document and it spreads the work across every core,
 with identical output for any thread count. It is also strict about what text it
